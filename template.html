@@ -73,10 +73,13 @@
       <section class="lab-study-interpretation" aria-labelledby="remediation-scope">
         <h3 class="content-card__title" id="remediation-scope">What this establishes</h3>
         <p>{{AGENT_SCOPE}}</p>
+        <p>On December 9, 2026 (UTC), a fresh GitHub-hosted Linux runner applied the original patch to a clean copy of the test project. Its measurements matched the published replay byte for byte. This check reused the patch from the single agent trial.</p>
       </section>
       <nav class="lab-source-links" aria-label="Remediation study evidence">
         <a href="{{AGENT_EVIDENCE}}/trial.json">Prompt and trial record</a>
+        <a href="{{AGENT_FIXTURE}}">Original test project</a>
         <a href="{{AGENT_EVIDENCE}}/replay.json">Replay measurements</a>
+        <a href="https://github.com/nicolasgioanni/cyber-lab-research/actions/runs/48212672072/job/147992578106">Independent Linux replay</a>
         <a href="{{AGENT_EVIDENCE}}/protocol.md">Method and replay instructions</a>
         <a href="{{AGENT_EVIDENCE}}/candidate.patch">Agent patch</a>
         <a href="https://github.com/advisories/GHSA-c2qf-rxjj-qqgw">CVE advisory</a>

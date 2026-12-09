@@ -88,6 +88,7 @@ def remediation_study():
     steps = ''.join(f'<li>{escape(step)}</li>' for step in trial['trace'])
     return dict(
         AGENT_EVIDENCE=f'{REPO}/blob/{REMEDIATION_COMMIT}/experiment/remediation',
+        AGENT_FIXTURE=f'{REPO}/tree/{REMEDIATION_COMMIT}/experiment/remediation/fixture',
         AGENT_FINDING=escape(finding), AGENT_TEASER=escape(teaser), AGENT_SCOPE=escape(scope),
         AGENT_SETUP=escape(trial['setup']),
         AGENT_METHOD=("The agent was asked to identify the affected version and dependency path, apply the "
