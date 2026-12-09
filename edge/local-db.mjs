@@ -7,6 +7,7 @@ export class Database {
     const statement = (values = []) => ({
       bind: (...args) => statement(args),
       first: async () => this.engine.prepare(sql).get(...values) ?? null,
+      all: async () => ({results:this.engine.prepare(sql).all(...values)}),
       run: async () => ({meta:{changes:this.engine.prepare(sql).run(...values).changes}}),
     });
     return statement();

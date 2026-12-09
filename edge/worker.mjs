@@ -11,6 +11,11 @@ const ACCEPT = '/access/accept';
 const VERIFY = '/access/verify';
 const DECLINE = '/access/decline';
 const POST_PATHS = [ACCEPT, VERIFY, DECLINE];
+const ACCOUNT_POSTS = new Set(['/api/accounts/register/options', '/api/accounts/register/verify',
+  '/api/accounts/login/options', '/api/accounts/login/verify', '/api/accounts/logout']);
+const ACCOUNT_PAGES = new Set(['/login', '/signup', '/dashboard', '/review']);
+const REVIEW_LIST = '/api/review/requests';
+const REVIEW_DECISION = '/api/review/decision';
 const COOKIE_PREFIX = '__Host-lab_visit_';
 const WEEK = 7 * 86400;
 const HOUR = 3600;
@@ -24,7 +29,9 @@ function response(body, status = 200, headers = {}) {
     'Content-Type': 'text/plain; charset=utf-8', 'Content-Security-Policy': CSP,
     'Cache-Control': 'private, no-store', 'Cloudflare-CDN-Cache-Control': 'no-store',
     'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()', ...headers
+    'X-Frame-Options': 'DENY', 'Strict-Transport-Security': 'max-age=31536000',
+    'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), publickey-credentials-get=(self), publickey-credentials-create=(self)', ...headers
   } });
 }
 function redirect(location) { return response(null, 303, {Location: location}); }
@@ -105,6 +112,7 @@ function maintenance(db, now) {
     db.prepare('DELETE FROM access_events WHERE id <= (SELECT max(id)-25000 FROM access_events)'),
     db.prepare('DELETE FROM admission_grants WHERE expires<=?').bind(now),
     db.prepare('DELETE FROM admission_grants WHERE id <= (SELECT max(id)-25000 FROM admission_grants)'),
+    db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now - 90*86400),
   ];
 }
 async function record(db, request, event, path, now) {
@@ -216,14 +224,14 @@ async function decline(db, request, now) {
   await db.batch([...statements, eventStatement(db,request,'declined',DECLINE,now), ...maintenance(db,now)]);
   return response(null, 204, secret ? {'Set-Cookie':cookie(keyId,'')} : {});
 }
-// Both admission POSTs share a budget. Only Cloudflare's edge-supplied address
+// Each route group has its own lab-only budget. Only Cloudflare's edge-supplied address
 // identifies the client; the private limiter receives a digest and no request data.
-async function checkAdmissionRate(request, limiter) {
+async function checkAdmissionRate(request, limiter, partition = '') {
   const ip = request.headers.get('CF-Connecting-IP') || '';
   if (!limiter || !/^[0-9a-f.:]{2,45}$/i.test(ip)) {
     return response('Lab admission is temporarily unavailable.', 503, {'Retry-After': '10'});
   }
-  const key = await digest(text.encode(ip.toLowerCase()));
+  const key = await digest(text.encode(partition + ip.toLowerCase()));
   const decision = await limiter.fetch('https://lab-limiter.internal/check', {
     method: 'POST', headers: {'X-Lab-Client': key}, redirect: 'manual'
   });
@@ -240,11 +248,15 @@ async function serve(request, env, fetcher) {
   const path = url.pathname;
   const read = method === 'GET' || method === 'HEAD';
   if (url.origin !== ORIGIN) {
-    const destination = PUBLIC_POLICIES.has(path) ? path : gateFor(path);
+    if (path.startsWith('/api/')) return response('Forbidden',403);
+    const destination = PUBLIC_POLICIES.has(path) || ACCOUNT_PAGES.has(path) ? path : gateFor(path);
     return read ? redirect(ORIGIN + destination) : response('Forbidden',403);
   }
-  if (method === 'POST' && (path === VERIFY || path === ACCEPT)) {
-    const limited = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER);
+  const accountPost = ACCOUNT_POSTS.has(path);
+  const reviewPost = path === REVIEW_DECISION;
+  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost;
+  if (method === 'POST' && (path === VERIFY || path === ACCEPT || (accountPost && path !== '/api/accounts/logout') || reviewPost)) {
+    const limited = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER, reviewPost ? 'review:' : accountPost ? 'accounts:' : '');
     if (limited) return limited;
   }
   if (read) {
@@ -261,6 +273,8 @@ async function serve(request, env, fetcher) {
     }
     if (path === '/exit' || PUBLIC_POLICIES.has(path)) return documentResponse(DOCUMENTS[path], method);
   }
+  if (path.startsWith('/api/') && !accountPost && !reviewPost && path !== REVIEW_LIST)
+    return response('Not found',404);
   const db = env.LAB_EVENTS;
   if (!db || env.BOT_CONTROL !== 'turnstile' ||
       !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY)
@@ -271,11 +285,30 @@ async function serve(request, env, fetcher) {
     await record(db,request,'request_denied',POST_PATHS.includes(path) ? path : '/unknown',now);
     return response(message,status,headers);
   };
-  if (POST_PATHS.includes(path) ? method !== 'POST' : !read)
-    return deny('Method not allowed',405,{Allow:POST_PATHS.includes(path) ? 'POST' : 'GET, HEAD'});
+  if (postOnly ? method !== 'POST' : !read)
+    return deny('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
   if (method === 'POST' && (url.search || request.headers.get('Origin') !== ORIGIN ||
       (request.headers.has('Sec-Fetch-Site') && request.headers.get('Sec-Fetch-Site') !== 'same-origin')))
     return deny('Forbidden',403);
+  if (accountPost) {
+    const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION);
+    // Keep credential data out of the security log. A telemetry outage must not hide a completed sign-up.
+    const event = result.ok ? 'account_completed' : 'account_denied';
+    await record(db,request,event,path,now).catch(() => console.error('Account event could not be recorded.'));
+    // Preserve each individual cookie returned by the ceremony and add the site headers.
+    const secured = response(result.body, result.status);
+    for (const [key,value] of result.headers) {
+      if (key !== 'set-cookie') secured.headers.set(key,value);
+    }
+    for (const value of result.headers.getSetCookie()) secured.headers.append('Set-Cookie',value);
+    return secured;
+  }
+  if (path === '/login' || path === '/signup') {
+    return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method);
+  }
+  if (path === '/dashboard' || path === '/review' || path === REVIEW_LIST || reviewPost) {
+    return privateRoute(request,env,path,now);
+  }
   if (path === VERIFY) {
     const input = await verificationInput(request);
     if (!input || !await verifyBot(request, env.TURNSTILE_SECRET_KEY, input, fetcher)) {
@@ -296,6 +329,8 @@ async function serve(request, env, fetcher) {
   if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
   return redirect(gateFor(path));
 }
+/* PACK:ACCOUNTS_CODE */
+/* PACK:REVIEW_CODE */
 async function handle(request, env, fetcher = fetch) {
   try { return await serve(request,env,fetcher); }
   catch { return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'}); }

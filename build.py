@@ -103,6 +103,10 @@ def remediation_study():
 def render_page(content, destination, title, description, values, kind):
     shell = (ROOT / 'shell.html').read_text()
     is_entry = kind == 'entry'
+    scripts = {'entry': 'admission', 'signup': 'accounts', 'login': 'accounts',
+               'dashboard': 'accounts', 'review': 'review'}
+    script = scripts.get(kind)
+    needs_check = kind in ('entry', 'login', 'signup')
     options = []
     for name, label in [('system', 'System'), ('light', 'Light'), ('navy', 'My mode'), ('dark', 'Dark')]:
         detail = '<span class="theme-switcher__option-detail" aria-hidden="true">Auto</span>' if name == 'system' else ''
@@ -111,8 +115,8 @@ def render_page(content, destination, title, description, values, kind):
     page = shell.replace('{{MAIN}}', '' if is_entry else content).replace('{{DIALOG}}', content if is_entry else '')
     layout = dict(TITLE=escape(title), DESCRIPTION=escape(description, quote=True), REPO=REPO, PAGE_CLASS=kind + '-page',
                   THEME_OPTIONS=''.join(options),
-                  ADMISSION_SCRIPT='<script defer src="/assets/admission.js"></script>' if is_entry else '',
-                  GATE_CONFIG=f' data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="{POLICY_REVISION}"' if is_entry else '',
+                  ADMISSION_SCRIPT=f'<script defer src="/assets/{script}.js"></script>' if script else '',
+                  GATE_CONFIG=f' data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="{POLICY_REVISION}"' if needs_check else '',
                   SHELL_STATE=' inert' if is_entry else '')
     for key, value in dict(values, **layout).items():
         page = page.replace('{{' + key + '}}', value)
@@ -142,7 +146,22 @@ def render():
                           'Scanning the current files found nothing.')
     values.update(remediation_study())
     render_page((ROOT / 'template.html').read_text(), 'index.html', 'Home',
-                'Independent research into security controls and AI-assisted defense.', values, 'workspace')
+                'An independent lab developing a security remediation engine.', values, 'workspace')
+    account_template = (ROOT / 'account-template.html').read_text()
+    for route, title, description, action, links in [
+            ('signup', 'Request access', 'Create a passkey and submit your request to the lab owner for review.',
+             'register', '<a href="/login">Sign in with an approved passkey</a>'),
+            ('login', 'Sign in', 'Use the passkey associated with your approved lab account.',
+             'login', '<a href="/signup">Request access</a>')]:
+        registration = action == 'register'
+        fields = (ROOT / 'signup-fields.html').read_text() if registration else ''
+        result = (ROOT / 'signup-result.html').read_text() if registration else ''
+        account = dict(ACCOUNT_TITLE=title, ACCOUNT_DESCRIPTION=description, ACTION=action,
+                       ACCOUNT_FIELDS=fields, ACCOUNT_RESULT=result, ACCOUNT_LINKS=links)
+        render_page(account_template, route + '.html', title, description, account, route)
+    for template, title in [('dashboard', 'Dashboard'), ('review', 'Access requests')]:
+        render_page((ROOT / (template + '-template.html')).read_text(), template + '.html', title,
+                    'Owner review of account requests.' if template == 'review' else 'Private lab workspace.', {}, template)
     # A policy opened from the modal keeps the pending browser check in its original tab.
     def modal_links(copy):
         return copy.replace('<a ', '<a target="_blank" rel="noopener noreferrer" ')

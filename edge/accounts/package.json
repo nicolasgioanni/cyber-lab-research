@@ -1,0 +1,8 @@
+{
+  "name": "research-lab-accounts",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs", "test": "node --test test.mjs" },
+  "dependencies": { "@simplewebauthn/server": "14.2.0" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

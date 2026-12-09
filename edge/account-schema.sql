@@ -1,0 +1,59 @@
+CREATE TABLE IF NOT EXISTS account_requests (
+  id TEXT PRIMARY KEY NOT NULL,
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 2 AND 64),
+  user_handle TEXT NOT NULL UNIQUE,
+  credential_id TEXT NOT NULL UNIQUE,
+  public_key TEXT NOT NULL,
+  counter INTEGER NOT NULL CHECK (counter >= 0),
+  policy_revision TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','denied','revoked')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS account_requests_status ON account_requests(status,expires_at);
+CREATE TABLE IF NOT EXISTS account_challenges (
+  challenge TEXT PRIMARY KEY NOT NULL,
+  cookie_hash TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0,1)),
+  kind TEXT NOT NULL CHECK (kind IN ('register','login')),
+  label TEXT,
+  user_handle TEXT,
+  policy_revision TEXT,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_challenges_expiry ON account_challenges(expires_at);
+CREATE INDEX IF NOT EXISTS account_challenges_kind ON account_challenges(kind);
+CREATE TABLE IF NOT EXISTS account_sessions (
+  digest TEXT PRIMARY KEY NOT NULL,
+  account_id TEXT NOT NULL REFERENCES account_requests(id) ON DELETE CASCADE,
+  authenticated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(account_id,authenticated_at);
+CREATE TABLE IF NOT EXISTS account_decisions (
+  id INTEGER PRIMARY KEY,
+  request_id TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('active','denied','revoked')),
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_decisions_at ON account_decisions(at);
+CREATE TRIGGER IF NOT EXISTS account_status_guard
+BEFORE UPDATE OF status ON account_requests
+WHEN NEW.status <> OLD.status AND NOT (
+  (OLD.status = 'pending' AND OLD.expires_at > unixepoch() AND NEW.status IN ('active','denied'))
+  OR (OLD.status = 'active' AND NEW.status = 'revoked')
+)
+BEGIN
+  SELECT RAISE(ABORT, 'Invalid account status change');
+END;
+CREATE TRIGGER IF NOT EXISTS account_status_changed
+AFTER UPDATE OF status ON account_requests
+WHEN NEW.status <> OLD.status
+BEGIN
+  INSERT INTO account_decisions(request_id,decision,at) VALUES(NEW.id,NEW.status,unixepoch());
+  UPDATE account_requests SET decided_at = unixepoch() WHERE id = NEW.id;
+  DELETE FROM account_sessions WHERE account_id = NEW.id AND NEW.status = 'revoked';
+END;

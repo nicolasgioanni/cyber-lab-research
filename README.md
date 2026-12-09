@@ -36,6 +36,12 @@ Open the [Research Lab](https://lab.nicolasmgioanni.dev/) to read the study. The
 
 The [Access Notice](https://lab.nicolasmgioanni.dev/access-notice), [Privacy Policy](https://lab.nicolasmgioanni.dev/privacy), [Cookies & Browser Storage](https://lab.nicolasmgioanni.dev/cookies), [Terms & Conditions](https://lab.nicolasmgioanni.dev/terms), [Security & Responsible Disclosure](https://lab.nicolasmgioanni.dev/security), and [AI Disclosure & Research Integrity](https://lab.nicolasmgioanni.dev/ai-disclosure) are directly readable. The popup and Access Notice share one text source. A successful acceptance records the displayed policy revision under the lab’s seven-day retention policy.
 
+## Research engine and dashboard
+
+The [engine overview](https://lab.nicolasmgioanni.dev/) introduces the research project. The studies above are available to visitors after the research notice. The private dashboard starts as an empty workspace for accounts the operator approves individually.
+
+To request dashboard access, register a passkey and choose an account label. Keep the full request reference and share it privately with the operator for review. After approval, use the same passkey to sign in. The dashboard runs on Cloudflare and offers no commands, scanner jobs or model calls. Its account and retention practices are described in the [lab privacy policy](https://lab.nicolasmgioanni.dev/privacy).
+
 The page uses the original Smart-Porfolio shell, navigation, policy layout, skill dialog, Space Grotesk type, themes and motion. The vendored CSS modules are annotated with their original filenames and distributed under the accompanying MIT license. The build fingerprints the public presentation assets. [Portfolio source](https://github.com/nicolasgioanni/Smart-Porfolio/tree/de48df2f857656d04f217d4f0e87f816cbfeba4a/src)
 
 Build the rendered documents with Python 3.9 or newer, then run the package and admission tests with Node 22.13 or later.

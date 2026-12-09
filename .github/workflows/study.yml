@@ -3,6 +3,20 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  accounts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify passkey implementation and packaged dependency bytes
+        working-directory: edge/accounts
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          git diff --exit-code -- worker.bundle.js THIRD-PARTY-NOTICES.txt
+          npm test
   reproduce:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

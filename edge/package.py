@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import shutil
+import sqlite3
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -15,7 +16,7 @@ SITE = ROOT / "site"
 # Only files in this list may be served before admission. Dependency order matters:
 # styles reference the fingerprinted font, then HTML references the final styles.
 ASSETS = ("OFL.txt", "portfolio-LICENSE.txt", "lab-mark.png", "space-grotesk-latin.woff2",
-          "theme.js", "admission.js", "portfolio-tokens.css", "portfolio.css", "study.css")
+          "theme.js", "admission.js", "accounts.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
 CSS_URL = re.compile(r"""url\(\s*(["']?)([^)'"]+)\1\s*\)""")
 HTML_ASSET = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])((?:\./|/)?assets/[^"']+)\2""")
 RELEASE_HASH = re.compile(r"\.[0-9a-f]{16}(?=\.[^.]+$)")
@@ -79,9 +80,10 @@ def package(output):
     documents = {route: render_document(SITE / name, asset_urls)
                  for route, name in [("/", "index.html"), ("/entry", "entry.html"), ("/exit", "exit.html")]}
     documents.update({route: render_document(SITE / (route[1:] + ".html"), asset_urls)
-                      for route in POLICY_TITLES})
-    if documents["/entry"].count("__TURNSTILE_SITEKEY__") != 1:
-        raise ValueError("Verification page must expose exactly one widget site key placeholder")
+                      for route in (*POLICY_TITLES, "/login", "/signup", "/dashboard", "/review")})
+    for route in ("/entry", "/login", "/signup"):
+        if documents[route].count("__TURNSTILE_SITEKEY__") != 1:
+            raise ValueError(f"{route} must have exactly one widget site key placeholder")
 
     output.mkdir(parents=True, exist_ok=True)
     allowed = set(files) | OUTPUT_FILES
@@ -97,13 +99,27 @@ def package(output):
     for filename, data in files.items():
         (output / filename).write_bytes(data)
 
-    schema = [statement.strip() for statement in (ROOT / "edge/schema.sql").read_text().split(";") if statement.strip()]
+    schema = []
+    for filename in ("account-schema.sql", "schema.sql"):
+        statement = ""
+        for line in (ROOT / "edge" / filename).read_text().splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                schema.append(statement.strip())
+                statement = ""
+        if statement.strip():
+            raise ValueError(f"Incomplete SQL in {filename}")
     source = (ROOT / "edge/worker.mjs").read_text()
     for name, value in [("DOCUMENTS", documents), ("POLICY_ROUTES", list(POLICY_TITLES)), ("REVISION", POLICY_REVISION), ("SCHEMA", schema), ("ASSETS", asset_urls)]:
         marker = f"/* PACK:{name} */ null"
         if source.count(marker) != 1:
             raise ValueError(f"Worker pack marker missing or ambiguous: {name}")
         source = source.replace(marker, json.dumps(value, ensure_ascii=True))
+    for marker, filename in [("ACCOUNTS_CODE", "accounts/worker.bundle.js"), ("REVIEW_CODE", "review.mjs")]:
+        placeholder = f"/* PACK:{marker} */"
+        if source.count(placeholder) != 1:
+            raise ValueError(f"Expected one {marker} insertion")
+        source = source.replace(placeholder, (ROOT / "edge" / filename).read_text())
     (output / "_worker.js").write_text(source)
     (output / "_routes.json").write_text(json.dumps({"version": 1, "include": ["/*"], "exclude": []}) + "\n")
     (output / "404.html").write_text("<!doctype html><html lang=en><meta charset=utf-8><title>Lab temporarily unavailable</title><h1>Lab temporarily unavailable</h1><p>Admission checks are unavailable. Please try again later.</p></html>\n")

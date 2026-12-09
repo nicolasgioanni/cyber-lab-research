@@ -26,3 +26,26 @@ CREATE TABLE IF NOT EXISTS admission_proofs (
   public_key TEXT NOT NULL,
   nonce TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS account_owner (
+  account_id TEXT PRIMARY KEY REFERENCES account_requests(id) ON DELETE CASCADE,
+  singleton INTEGER NOT NULL UNIQUE CHECK (singleton = 1)
+);
+CREATE TRIGGER IF NOT EXISTS account_owner_activate
+AFTER INSERT ON account_owner
+BEGIN
+  UPDATE account_requests SET status = 'active'
+  WHERE id = NEW.account_id AND status = 'pending' AND expires_at > unixepoch();
+  SELECT RAISE(ABORT, 'Owner registration is unavailable')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM account_requests WHERE id = NEW.account_id AND status = 'active'
+  );
+END;
+CREATE TABLE IF NOT EXISTS account_review_log (
+  id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  target TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve', 'deny', 'revoke'))
+);
+CREATE INDEX IF NOT EXISTS account_review_log_at ON account_review_log(at);

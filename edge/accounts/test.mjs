@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
+import { Database } from '../local-db.mjs';
+import { accountApi, sessionPrincipal, authorizedSession, pruneAccounts } from './accounts.mjs';
+
+const host = 'lab.nicolasmgioanni.dev', origin = 'https://' + host;
+const revision = 'test.revision';
+const bytes = value => Buffer.from(value).toString('base64url');
+const sha = value => createHash('sha256').update(value).digest();
+const schema = readFileSync(new URL('../account-schema.sql',import.meta.url),'utf8');
+
+function authenticator() {
+  const {publicKey,privateKey} = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const jwk = publicKey.export({format:'jwk'}), id = randomBytes(32);
+  const cose = isoCBOR.encode(new Map([[1,2],[3,-7],[-1,1],[-2,Buffer.from(jwk.x,'base64url')],[-3,Buffer.from(jwk.y,'base64url')]]));
+  return {
+    register(opts, flags = 0x45) {
+      const client = JSON.stringify({origin,type:'webauthn.create',challenge:opts.challenge});
+      const header = Buffer.concat([sha(host),Buffer.from([flags,0,0,0,0]),Buffer.alloc(16),Buffer.from([0,id.length]),id,cose]);
+      const object = isoCBOR.encode(new Map([['fmt','none'],['attStmt',new Map()],['authData',header]]));
+      return {id:bytes(id),rawId:bytes(id),type:'public-key',clientExtensionResults:{},
+        response:{clientDataJSON:bytes(client),attestationObject:bytes(object),transports:['internal']}};
+    },
+    login(opts, handle, count = 1, flags = 0x05) {
+      const client = JSON.stringify({origin,type:'webauthn.get',challenge:opts.challenge});
+      const countBytes = Buffer.alloc(4);
+      countBytes.writeUInt32BE(count);
+      const header = Buffer.concat([sha(host),Buffer.from([flags]),countBytes]);
+      const signature = sign('sha256',Buffer.concat([header,sha(client)]),privateKey);
+      return {id:bytes(id),rawId:bytes(id),type:'public-key',clientExtensionResults:{},
+        response:{clientDataJSON:bytes(client),authenticatorData:bytes(header),signature:bytes(signature),userHandle:handle}};
+    },
+  };
+}
+
+function harness() {
+  const db = new Database();
+  db.engine.exec(schema);
+  const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret'};
+  const provider = async (url, init) => {
+    assert.equal(url,'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+    assert.equal(init.body.get('secret'),env.TURNSTILE_SECRET_KEY);
+    const action = init.body.get('response').split('.')[0];
+    return Response.json({success:true,hostname:host,action});
+  };
+  async function post(route, data, cookies = '', rev = revision, extra = {}) {
+    const request = new Request(origin + '/api/accounts/' + route,{method:'POST',
+      headers:{origin,'Content-Type':'application/json',cookie:cookies,...extra},body:JSON.stringify(data)});
+    const result = await accountApi(request,env,provider,rev);
+    assert.match(result.headers.get('cache-control'),/no-store/);
+    const keys = result.headers.getSetCookie().filter(c => !c.includes('Max-Age=0;'));
+    for (const key of keys) assert.match(key,/; Secure; HttpOnly; SameSite=Strict$/);
+    return {headers:result.headers,status:result.status,body:result.status === 204 ? null : await result.json(),cookie:keys.map(c => c.split(';')[0]).join('; ')};
+  }
+  function start(kind, other = {}) {
+    return post(kind + '/options',{label:'Example Researcher',policyRevision:revision,token:'lab_' + kind + '.' + randomUUID(),...other});
+  }
+  const principal = cookie => sessionPrincipal(new Request(origin + '/dashboard',{headers:{cookie}}),env);
+  return {db,env,post,start,principal};
+}
+async function makeAccount(h, auth) {
+  const start = await h.start('register');
+  assert.equal(start.status,200);
+  assert.equal(start.body.authenticatorSelection.userVerification,'required');
+  assert.equal(start.body.authenticatorSelection.residentKey,'required');
+  assert.equal(start.body.rp.id,host);
+  const credential = auth.register(start.body);
+  const result = await h.post('register/verify',{credential},start.cookie);
+  assert.equal(result.status,201,JSON.stringify(result.body));
+  assert.equal(result.body.status,'pending');
+  assert.match(result.body.requestId,/^[\da-f-]{36}$/);
+  assert.equal(result.cookie,'');
+  return {id:result.body.requestId,handle:start.body.user.id};
+}
+async function signIn(h, auth, handle, count, flags) {
+  const start = await h.start('login');
+  assert.equal(start.status,200);
+  assert.equal(start.body.userVerification,'required');
+  return h.post('login/verify',{credential:auth.login(start.body,handle,count,flags)},start.cookie);
+}
+
+test('verified registration is pending; only an approved passkey can open a session, revocation is immediate',async () => {
+  const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
+  assert.equal((await h.principal('')),null);
+  assert.equal((await signIn(h,auth,handle)).status,403);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const wrongKey = authenticator(), start = await h.start('login');
+  const bogus = wrongKey.login(start.body,handle);
+  const right = auth.login(start.body,handle);
+  bogus.id = bogus.rawId = right.id;
+  assert.equal((await h.post('login/verify',{credential:bogus},start.cookie)).status,403);
+  assert.equal((await signIn(h,auth,'wrong-user-handle')).status,403);
+  assert.equal((await signIn(h,auth,handle,1,1)).status,403);
+  const member = await signIn(h,auth,handle);
+  assert.equal(member.status,200);
+  assert.equal(member.body.status,'active');
+  const principal = await h.principal(member.cookie);
+  assert.equal(principal.id,id);
+  assert.ok(Math.abs(Date.now()/1000 - principal.authenticatedAt) < 5);
+  assert.equal(principal.sessionDigest,sha(member.cookie.split('=')[1]).toString('base64url'));
+  assert.equal(await h.principal(member.cookie + '; ' + member.cookie),null);
+  assert.equal(await sessionPrincipal(new Request('https://example.org/',{headers:{cookie:member.cookie}}),h.env),null);
+  assert.equal((await signIn(h,auth,handle,1)).status,403);
+  h.db.engine.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
+  assert.equal(await h.principal(member.cookie),null);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions').get().n,0);
+  assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id));
+});
+
+test('cookie and policy are bound to one challenge; stale, expired, duplicated or foreign checks fail closed',async () => {
+  const h = harness(), auth = authenticator();
+  assert.equal((await h.start('register',{policyRevision:'older'})).status,409);
+  assert.equal((await h.start('register',{token:'lab_login.wrong-action'})).status,403);
+  assert.equal((await h.start('register',{label:'<invalid>'})).status,400);
+  const duplicate = 'lab_register.' + randomUUID();
+  const start = await h.start('register',{token:duplicate});
+  const credential = auth.register(start.body), other = await h.start('register');
+  assert.equal((await h.post('register/verify',{credential},other.cookie)).status,403);
+  assert.equal((await h.post('register/verify',{credential},start.cookie,revision,{origin:'https://elsewhere.test'})).status,403);
+  assert.equal((await h.post('register/verify',{credential},start.cookie,revision,{'Sec-Fetch-Site':'same-site'})).status,403);
+  assert.equal((await h.post('register/verify',{credential},start.cookie,'updated')).status,409);
+  assert.equal((await h.post('register/verify',{credential},start.cookie)).status,403);
+  assert.equal((await h.start('register',{token:duplicate})).status,429);
+  const credential2 = auth.register(other.body);
+  const attempts = await Promise.all([1,2].map(() => h.post('register/verify',{credential:credential2},other.cookie)));
+  assert.deepEqual(attempts.map(r=>r.status).sort(),[201,403]);
+  const reused = await h.start('register');
+  assert.equal((await h.post('register/verify',{credential:auth.register(reused.body)},reused.cookie)).status,409);
+  const exp = await h.start('register');
+  h.db.engine.prepare('UPDATE account_challenges SET expires_at=0 WHERE challenge=?').run(exp.body.challenge);
+  assert.equal((await h.post('register/verify',{credential:auth.register(exp.body)},exp.cookie)).status,403);
+  assert.equal((await h.post('register/options',{label:'A'.repeat(5000)})).status,413);
+  assert.equal((await h.post('admin/grant',{})).status,404);
+});
+
+test('owner transitions, session expiry, logout and retention',async () => {
+  const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const first = await signIn(h,auth,handle,1);
+  assert.equal((await h.post('logout',{},first.cookie)).status,204);
+  assert.equal(await h.principal(first.cookie),null);
+  const second = await signIn(h,auth,handle,2);
+  assert.equal(await authorizedSession(new Request(origin + '/dashboard',{headers:{cookie:second.cookie}}),h.env),true);
+  h.db.engine.exec('UPDATE account_sessions SET expires_at=0');
+  assert.equal(await h.principal(second.cookie),null);
+  const pending = await makeAccount(h,authenticator());
+  h.db.engine.prepare('UPDATE account_requests SET expires_at=0 WHERE id=?').run(pending.id);
+  assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(pending.id));
+  const denied = await makeAccount(h,authenticator());
+  h.db.engine.prepare("UPDATE account_requests SET status='denied' WHERE id=?").run(denied.id);
+  assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(denied.id));
+  await pruneAccounts(h.db,Math.floor(Date.now()/1000) + 14*86400 + 2);
+  assert.deepEqual(h.db.engine.prepare('SELECT id FROM account_requests').all().map(r=>r.id),[id]);
+  assert.equal(h.db.engine.prepare('SELECT COUNT(*) n FROM account_challenges').get().n,0);
+});
+
+test('synchronized passkeys with a zero counter, session rotation, decision audit and recovery retention',async () => {
+  const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const first = await signIn(h,auth,handle,0);
+  assert.equal(first.status,200);
+  const start = await h.start('login');
+  const second = await h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie + '; ' + first.cookie);
+  assert.equal(second.status,200);
+  assert.notEqual(first.cookie,second.cookie);
+  assert.equal(await h.principal(first.cookie),null);
+  assert.equal((await h.principal(second.cookie)).id,id);
+  h.db.engine.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
+  assert.deepEqual(h.db.engine.prepare('SELECT decision FROM account_decisions WHERE request_id=? ORDER BY id').all(id).map(r=>r.decision),['active','revoked']);
+  await pruneAccounts(h.db,Math.floor(Date.now()/1000) + 15*86400);
+  assert.equal(h.db.engine.prepare('SELECT COUNT(*) n FROM account_requests').get().n,0);
+  assert.equal(h.db.engine.prepare('SELECT COUNT(*) n FROM account_decisions').get().n,2);
+  await pruneAccounts(h.db,Math.floor(Date.now()/1000) + 31*86400);
+  assert.equal(h.db.engine.prepare('SELECT COUNT(*) n FROM account_decisions').get().n,0);
+});
+
+test('options handle two simultaneous tabs and cap abandoned cookies and cleanup header sizes',async () => {
+  const h = harness();
+  const names = Array.from({length:32},() => '__Host-lab_pk_' + bytes(randomBytes(32)));
+  const cookies = n => names.slice(0,n).map(k=>k + '=' + bytes(randomBytes(32))).join('; ');
+  const open = ct => h.post('login/options',{token:'lab_login.' + randomUUID()},cookies(ct));
+  const two = await open(1);
+  assert.equal(two.status,200);
+  assert.equal(two.headers.getSetCookie().length,1);
+  const eighth = await open(8);
+  assert.equal(eighth.status,200);
+  assert.equal(eighth.headers.getSetCookie().length,2);
+  assert.match(eighth.headers.getSetCookie()[0],new RegExp('^' + names[0] + '=;'));
+  const overflow = await open(32);
+  assert.equal(overflow.status,429);
+  const clears = overflow.headers.getSetCookie();
+  assert.equal(clears.length,16);
+  assert.ok(clears.every(c=>c.includes('Max-Age=0;')));
+  assert.ok(Buffer.byteLength(clears.join('\n')) < 2048);
+});
