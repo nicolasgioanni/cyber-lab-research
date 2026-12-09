@@ -103,9 +103,17 @@ def remediation_study():
 def render_page(content, destination, title, description, values, kind):
     shell = (ROOT / 'shell.html').read_text()
     is_entry = kind == 'entry'
-    scripts = {'entry': 'admission', 'signup': 'accounts', 'login': 'accounts',
-               'dashboard': 'accounts', 'review': 'review'}
-    script = scripts.get(kind)
+    scripts = {'entry': ['admission'], 'signup': ['accounts'], 'login': ['accounts'],
+               'dashboard': ['private'], 'review': ['private', 'review']}
+    private = kind in ('dashboard', 'review')
+    routes = [('/', 'Home')] + ([('/dashboard', 'Dashboard')] if private else
+                                [('/login', 'Sign in'), ('/signup', 'Request access')])
+    desktop_routes = '\n'.join(
+        f'        <a href="{path}" class="main-navigation__link hover-base-1 hover-base-1--route" '
+        f'data-navigation-link="true"><span>{label}</span></a>' for path, label in routes)
+    mobile_routes = '\n'.join(
+        f'          <a href="{path}" class="mobile-navigation__link hover-base-1 hover-base-1--compact">{label}</a>'
+        for path, label in routes)
     needs_check = kind in ('entry', 'login', 'signup')
     options = []
     for name, label in [('system', 'System'), ('light', 'Light'), ('navy', 'My mode'), ('dark', 'Dark')]:
@@ -115,7 +123,9 @@ def render_page(content, destination, title, description, values, kind):
     page = shell.replace('{{MAIN}}', '' if is_entry else content).replace('{{DIALOG}}', content if is_entry else '')
     layout = dict(TITLE=escape(title), DESCRIPTION=escape(description, quote=True), REPO=REPO, PAGE_CLASS=kind + '-page',
                   THEME_OPTIONS=''.join(options),
-                  ADMISSION_SCRIPT=f'<script defer src="/assets/{script}.js"></script>' if script else '',
+                  DESKTOP_ROUTES=desktop_routes, MOBILE_ROUTES=mobile_routes,
+                  ADMISSION_SCRIPT=''.join(f'<script defer src="/assets/{script}.js"></script>'
+                                           for script in scripts.get(kind, [])),
                   GATE_CONFIG=f' data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="{POLICY_REVISION}"' if needs_check else '',
                   SHELL_STATE=' inert' if is_entry else '')
     for key, value in dict(values, **layout).items():

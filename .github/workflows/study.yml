@@ -37,7 +37,7 @@ jobs:
           python3 -m json.tool "$RUNNER_TEMP/findings.json"
           python3 build.py
           git diff --exit-code -- site/
-          node --test edge/test.mjs
+          node --test edge/test.mjs edge/private-ui.test.mjs
 
   remediation:
     runs-on: ubuntu-24.04

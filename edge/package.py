@@ -16,7 +16,7 @@ SITE = ROOT / "site"
 # Only files in this list may be served before admission. Dependency order matters:
 # styles reference the fingerprinted font, then HTML references the final styles.
 ASSETS = ("OFL.txt", "portfolio-LICENSE.txt", "lab-mark.png", "space-grotesk-latin.woff2",
-          "theme.js", "admission.js", "accounts.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
+          "theme.js", "admission.js", "accounts.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
 CSS_URL = re.compile(r"""url\(\s*(["']?)([^)'"]+)\1\s*\)""")
 HTML_ASSET = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])((?:\./|/)?assets/[^"']+)\2""")
 RELEASE_HASH = re.compile(r"\.[0-9a-f]{16}(?=\.[^.]+$)")

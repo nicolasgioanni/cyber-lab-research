@@ -349,7 +349,13 @@ test('protected pages, aliases and owner APIs never render private data before a
   const user=accountFixture(e,'active');
   const page=await call(e,'/dashboard',{cookie:user.cookie});
   assert.equal(page.status,200); assert.match(page.headers.get('Cache-Control'),/no-store/);
-  assert.doesNotMatch(await page.text(),/href="\/review"|data-research-view|id="review-list"/);
+  const dashboardHtml = await page.text();
+  assert.doesNotMatch(dashboardHtml,/href="\/(?:review|login|signup)"|data-research-view|id="review-list"/);
+  assert.equal((dashboardHtml.match(/href="\/dashboard"/g) || []).length,2);
+  assert.match(dashboardHtml,/private\.[a-f0-9]{16}\.js/);
+  const loginHtml = await (await call(e,'/login')).text();
+  assert.match(loginHtml,/href="\/signup"/);
+  assert.doesNotMatch(loginHtml,/private\.[a-f0-9]{16}\.js/);
   assert.equal((await call(e,'/api/review/requests',{cookie:user.cookie})).status,403);
   assert.equal((await call(e,'/review',{cookie:user.cookie})).status,403);
   assert.equal((await call(e,'/dashboard',{cookie:user.cookie+'; '+user.cookie})).status,303);
@@ -363,7 +369,11 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending'), denied=accountFixture(e,'pending');
   const opts={cookie:owner.cookie};
   assert.match(await (await call(e,'/dashboard',opts)).text(),/href="\/review"/);
-  assert.equal((await call(e,'/review',opts)).status,200);
+  const review = await call(e,'/review',opts);
+  assert.equal(review.status,200);
+  const reviewHtml = await review.text();
+  assert.doesNotMatch(reviewHtml,/href="\/(?:login|signup)"/);
+  assert.match(reviewHtml,/private\.[a-f0-9]{16}\.js/);
   const list=await (await call(e,'/api/review/requests',opts)).json();
   assert.equal(list.items.length,2);
   assert.deepEqual(Object.keys(list.items[0]).sort(),['created_at','id','label','status']);

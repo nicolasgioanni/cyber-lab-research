@@ -11,23 +11,6 @@
   window.addEventListener('pagehide', event => { if (event.persisted) document.body.hidden = true; });
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 
-  const signout = byId('account-logout');
-  if (signout) {
-    signout.addEventListener('click', async () => {
-      signout.disabled = true;
-      try {
-        const result = await post('/api/accounts/logout', {});
-        if (result.status !== 204 && result.status !== 401) throw Error();
-        location.replace('/login');
-      } catch {
-        byId('logout-status').textContent = 'Sign-out could not be confirmed. Check your connection and try again.';
-        signout.disabled = false;
-        signout.focus();
-      }
-    });
-    return;
-  }
-
   const form = byId('account-form');
   if (!form) return;
   const action = form.dataset.action;

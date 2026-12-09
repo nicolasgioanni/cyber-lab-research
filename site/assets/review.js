@@ -16,8 +16,10 @@
   }
   async function api(url,options) {
     const response = await fetch(url,{credentials:'same-origin',mode:'same-origin',cache:'no-store',redirect:'error',...options});
-    if (response.status === 401) { location.assign('/login'); throw Error('Sign in again to continue.'); }
-    if (response.status === 403) throw Error('Owner access is required.');
+    if (response.status === 401 || response.status === 403) {
+      window.dispatchEvent(new Event('lab-session-ended'));
+      throw Error('Sign in again to continue.');
+    }
     const data = await response.json();
     if (!response.ok) throw Error(data.error || 'The request was unsuccessful.');
     return data;
@@ -77,8 +79,5 @@
   }
   const next = button('Load more',() => load(true));
   list.after(next);
-  // A restored dashboard must obtain a fresh server-side authorization decision.
-  addEventListener('pagehide',() => { list.replaceChildren(); message.textContent = ''; });
-  addEventListener('pageshow',event => { if (event.persisted) location.reload(); });
   load(false);
 })();
