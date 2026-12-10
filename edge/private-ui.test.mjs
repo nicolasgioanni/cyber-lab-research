@@ -2,44 +2,61 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import {webcrypto} from 'node:crypto';
 
 const script = readFileSync(new URL('../site/assets/private.js', import.meta.url), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const allowed = () => new Response(null, {headers: {'Content-Type': 'text/html; charset=utf-8'}});
+const allowed = () => new Response('<main></main>', {headers: {'Content-Type': 'text/html; charset=utf-8','X-Lab-View':'verified'}});
 
 function privatePage() {
   const calls = [], redirects = [], timers = new Map();
   let next = 0;
   const window = new EventTarget(), document = new EventTarget();
-  const body = {hidden:false, content:'Private review queue', replaceChildren() { this.content = ''; }};
+  const body = {hidden:false, content:'Neutral session check', replaceChildren(...nodes) { this.content = nodes.length ? 'Neutral retry' : ''; }};
+  const nodes = [];
+  document.createElement = tag => {
+    const el = Object.assign(new EventTarget(), {tag, append() {}, focus() {}});
+    nodes.push(el);
+    return el;
+  };
   document.body = body;
   document.hidden = false;
   document.getElementById = () => null;
+  document.querySelector = selector => ({replaceChildren(...nodes) { if (selector === '#lab-main') body.content=nodes.join(''); }});
+  class DOMParser {
+    parseFromString() {
+      const main = {contains:() => true, childNodes:['Private review queue']};
+      return {title:'Access requests', body:{className:'review-page'},
+        getElementById:() => main, querySelector:selector => selector==='#lab-main' ? main : {childNodes:[]}};
+    }
+  }
   const fetch = (path, options) => new Promise((resolve, reject) => { calls.push({path, options, resolve, reject}); });
-  const location = {pathname:'/review', replace(dest) {
+  window.labBrowserSession = {fetch};
+  const location = {pathname:'/review', reload() { redirects.push('/review'); }, replace(dest) {
     assert.equal(body.hidden, true);
     assert.equal(body.content, '');
     redirects.push(dest);
   }};
-  runInNewContext(script, {window, document, location, fetch, AbortController,
+  runInNewContext(script, {window, document, location, DOMParser, AbortController, Event,
     setTimeout(fn, ms) { timers.set(++next, {fn, ms}); return next; },
     clearTimeout(id) { timers.delete(id); }});
-  return {calls, body, redirects, window, document, timers};
+  return {calls, body, redirects, window, document, timers, nodes};
 }
 
-test('a visible owner view rechecks the same private path each minute and clears before redirect', async () => {
+test('the private shell requires a verified GET and rechecks the visible private path each minute', async () => {
   const ui = privatePage();
   assert.equal(ui.calls.length, 1);
   const {path, options} = ui.calls[0];
   assert.equal(path, '/review');
-  for (const [key, value] of Object.entries({method:'HEAD', redirect:'manual', credentials:'same-origin', cache:'no-store'})) {
-    assert.equal(options[key], value);
-  }
+  assert.equal(options.method,'GET');
+  assert.equal(ui.body.content,'Neutral session check');
   ui.calls[0].resolve(allowed());
   await flush();
   const interval = [...ui.timers.values()].find(item => item.ms === 60000);
   assert.ok(interval);
+  assert.equal(ui.body.content,'Private review queue');
   interval.fn();
+  assert.equal(ui.calls[1].options.method,'HEAD');
   ui.calls[1].resolve(new Response(null, {status:403}));
   await flush();
   assert.deepEqual(ui.redirects, ['/login']);
@@ -68,13 +85,30 @@ test('a stale in-flight success cannot reveal a hidden or restored private view'
   assert.deepEqual(ui.redirects, ['/login']);
 });
 
-test('a failed HEAD check or a browser challenge clears the private queue', async () => {
-  for (const reply of [null, new Response(null, {headers:{'Content-Type':'text/html', 'cf-mitigated':'challenge'}})]) {
+test('unsigned shell HTML never mounts the private view', async () => {
+  const ui = privatePage();
+  ui.calls[0].resolve(new Response(null, {headers:{'Content-Type':'text/html'}}));
+  await flush();
+  assert.deepEqual(ui.redirects, ['/login']);
+});
+
+test('a transient liveness failure clears private contents and offers an in-place retry without a passkey', async () => {
+  for (const reply of [null, new Response(null,{status:429}), new Response(null,{status:503}),
+      new Response(null,{status:403,headers:{'cf-mitigated':'challenge'}})]) {
     const ui = privatePage();
-    if (reply) ui.calls[0].resolve(reply);
-    else ui.calls[0].reject(new TypeError('offline'));
+    ui.calls[0].resolve(allowed());
     await flush();
-    assert.deepEqual(ui.redirects, ['/login']);
+    const interval = [...ui.timers.values()].find(item=>item.ms===60000);
+    interval.fn();
+    if (reply) ui.calls[1].resolve(reply);
+    else ui.calls[1].reject(new TypeError('offline'));
+    await flush();
+    assert.deepEqual(ui.redirects,[]);
+    assert.equal(ui.body.content,'Neutral retry');
+    assert.equal(ui.body.hidden,false);
+    const retry=ui.nodes.find(node=>node.textContent==='Try again');
+    retry.dispatchEvent(new Event('click'));
+    assert.deepEqual(ui.redirects,['/review']);
   }
 });
 
@@ -135,8 +169,10 @@ test('review clears rows and pending decisions when hidden and reads a fresh que
   let passkey;
   const navigator = {credentials:{get(options) { return new Promise(resolve => { passkey = {...options,resolve}; }); }}};
   const PublicKeyCredential = {parseRequestOptionsFromJSON(value) { return value; }};
-  runInNewContext(script, {window,document,fetch,URL,navigator,PublicKeyCredential,
+  window.labBrowserSession = {fetch};
+  runInNewContext(script, {window,document,URL,navigator,PublicKeyCredential,
     location:{origin:'https://lab.example'},AbortController,AbortSignal});
+  window.dispatchEvent(new Event('lab-private-ready'));
   const list = elements.get('review-list'), modal = elements.get('review-confirm');
   const item = {label:'Fixture applicant',id:'fixture-id',created_at:0,status:'pending'};
   calls[0].resolve(Response.json({items:[item],after:null}));
@@ -166,7 +202,7 @@ test('review clears rows and pending decisions when hidden and reads a fresh que
   document.hidden = false;
   document.dispatchEvent(new Event('visibilitychange'));
   assert.equal(calls.length,3);
-  assert.equal(calls[2].options.cache,'no-store');
+  assert.ok(calls[2].options.signal);
   document.hidden = true;
   document.dispatchEvent(new Event('visibilitychange'));
   assert.equal(calls[2].options.signal.aborted,true);
@@ -192,4 +228,61 @@ test('review clears rows and pending decisions when hidden and reads a fresh que
   calls[4].resolve(Response.json(counts));
   await flush();
   assert.equal(results.childElementCount,0);
+});
+
+test('browser session proof survives another tab through a stored non-exportable key and cannot fall back to cookie-only fetch', async () => {
+  const source=readFileSync(new URL('../site/assets/session.js',import.meta.url),'utf8');
+  const records=new Map(), calls=[];
+  const store={
+    index:()=>({openCursor:()=>({})}),
+    put:record=>{records.set(record.id,record);return {result:record.id};},
+    get:key=>({result:records.get(key)}),
+    delete:key=>({result:records.delete(key)})
+  };
+  const db={transaction() {
+    const tx={objectStore:()=>store};
+    setImmediate(()=>tx.oncomplete());
+    return tx;
+  }};
+  const indexedDB={open() {
+    const request={result:db};
+    setImmediate(()=>request.onsuccess());
+    return request;
+  }};
+  const origin='https://lab.example';
+  let keyId, nonce=0;
+  const fetch=async(target, options)=>{
+    calls.push({target:String(target),options});
+    if(target==='/api/session/challenge') return Response.json({keyId,nonce:String(++nonce)});
+    return Response.json({ok:true});
+  };
+  function tab() {
+    const window=new EventTarget();
+    runInNewContext(source,{window,location:{origin},crypto:webcrypto,fetch,indexedDB,
+      IDBKeyRange:{upperBound:x=>x},Response,Headers,URL,AbortSignal,TextEncoder,btoa});
+    return window.labBrowserSession;
+  }
+  const publicKeys=await Promise.all([tab().createLoginKey(),tab().createLoginKey()]);
+  assert.equal(records.size,2);
+  const raw=Buffer.from(publicKeys[0],'base64');
+  const digest=async bytes=>Buffer.from(await webcrypto.subtle.digest('SHA-256',bytes)).toString('hex');
+  keyId=await digest(raw);
+  const record=records.get(keyId);
+  assert.equal(record.privateKey.extractable,false);
+  await assert.rejects(webcrypto.subtle.exportKey('jwk',record.privateKey));
+  const target='/api/review/decision', body='{"action":"approve"}';
+  await tab().fetch(target,{method:'POST',headers:{'Content-Type':'application/json'},body});
+  const signed=calls.at(-1);
+  assert.equal(signed.target,origin+target);
+  assert.equal(signed.options.cache,'no-store');
+  assert.equal(signed.options.credentials,'same-origin');
+  assert.equal(signed.options.headers.get('X-Lab-Nonce'),'1');
+  const message=JSON.stringify(['lab-session-v1','1','POST',origin+target,await digest(Buffer.from(body))]);
+  const key=await webcrypto.subtle.importKey('raw',raw,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+  assert.ok(await webcrypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,
+    Buffer.from(signed.options.headers.get('X-Lab-Signature'),'base64'),Buffer.from(message)));
+  records.delete(keyId);
+  assert.equal((await tab().fetch(target,{method:'POST',body})).status,401);
+  assert.equal(calls.length,3);
+  assert.equal(calls.at(-1).target,'/api/session/challenge');
 });

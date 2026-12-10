@@ -20,6 +20,7 @@ const ACCOUNT_OUTCOMES = {
   '/api/accounts/register/verify': ['registration_requested','registration_denied']
 };
 const ACCOUNT_PAGES = new Set(['/login', '/signup', '/dashboard', '/review']);
+const SESSION_CHALLENGE = '/api/session/challenge';
 const REVIEW_LIST = '/api/review/requests';
 const REVIEW_SUMMARY = '/api/review/security-summary';
 const REVIEW_DECISION = '/api/review/decision';
@@ -297,11 +298,12 @@ async function serve(request, env, fetcher) {
     return read ? redirect(ORIGIN + destination) : response('Forbidden',403);
   }
   const accountPost = ACCOUNT_POSTS.has(path);
+  const sessionChallenge = path === SESSION_CHALLENGE;
   const reviewPost = path === REVIEW_DECISION || path === REVIEW_OPTIONS;
-  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost;
+  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost || sessionChallenge;
   const logout = path === '/api/accounts/logout';
   const reviewRead = path === REVIEW_LIST || path === REVIEW_SUMMARY;
-  if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead)
+  if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead && !sessionChallenge)
     return response('Not found',404);
   if (postOnly ? method !== 'POST' : !read)
     return response('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
@@ -332,7 +334,8 @@ async function serve(request, env, fetcher) {
     if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && !reviewRead) return redirect(gateFor(path));
   }
   const db = env.LAB_EVENTS;
-  if (!db || (!logout && (env.BOT_CONTROL !== 'turnstile' ||
+  const requiresBotConfig = ['/login','/signup','/verify',VERIFY,ACCEPT,DECLINE].includes(path) || (accountPost && !logout);
+  if (!db || (requiresBotConfig && (env.BOT_CONTROL !== 'turnstile' ||
       !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY))) {
     await sampleSecurity(env,'service_unavailable',path);
     return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'});
@@ -343,6 +346,10 @@ async function serve(request, env, fetcher) {
     await record(db,request,'request_denied',POST_PATHS.includes(path) ? path : '/unknown',now);
     return response(message,status,headers);
   };
+  if (sessionChallenge) {
+    const result = await LabAccounts.issueSessionChallenge(request,env);
+    return response(result.body,result.status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
+  }
   if (accountPost) {
     const onLogout = () => recordAccountEvent(db,request,'signed_out',path,now);
     let failure = 'service_unavailable';

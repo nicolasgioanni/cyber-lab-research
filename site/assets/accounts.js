@@ -175,6 +175,7 @@
     clearWidget();
     widgetHost.hidden = true;
     status.textContent = 'Preparing your passkey request…';
+    if (!register) payload.publicKey = await window.labBrowserSession.createLoginKey();
     const result = await post('/api/accounts/' + action + '/options', payload);
     await checkResponse(result);
     const raw = await result.json();

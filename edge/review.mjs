@@ -35,43 +35,42 @@ async function securitySummary(db,ownerArgs) {
   return reviewJson({...row,cleanupStatus});
 }
 
-async function reviewInput(request, maxBytes) {
-  if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
-  const reader = request.body.getReader();
-  const chunks = [];
-  let bytes = 0;
-  for (;;) {
-    const {done,value} = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > maxBytes) { await reader.cancel(); return null; }
-    chunks.push(value);
-  }
+function reviewInput(request, bytes, maxBytes) {
+  if (!bytes.length || bytes.length > maxBytes || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
   try {
-    const input = JSON.parse(await new Blob(chunks).text());
+    const input = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
     return typeof input?.id === 'string' && REQUEST_ID.test(input.id) && DECISIONS.has(input.action) ? input : null;
   } catch { return null; }
 }
 
 async function privateRoute(request,env,path) {
   const doc = path === '/dashboard' || path === '/review';
-  const principal = await LabAccounts.sessionPrincipal(request,env);
+  const principal = await LabAccounts.lookupSessionBinding(request,env);
   if (!principal) {
     if (!doc && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return doc ? redirect('/login') : reviewJson({error:'Sign in to continue.'},401);
   }
   const db = env.LAB_EVENTS;
+  if (doc && request.method === 'GET' && !request.headers.has('X-Lab-Nonce') && !request.headers.has('X-Lab-Signature')) {
+    return documentResponse(DOCUMENTS['/private-shell'],request.method,{'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature'});
+  }
+  const verifiedBody = await LabAccounts.consumeSessionProof(request,db,principal);
+  if (!verifiedBody) {
+    if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
+    return reviewJson({error:'Confirm this browser session to continue.'},401);
+  }
+  const viewHeaders = {'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature','X-Lab-View':'verified'};
   const ownerArgs = [principal.id,principal.sessionDigest];
   const owner = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
   if (path === '/dashboard') {
     const review = owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
-    return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review),request.method,{'Vary':'Cookie'});
+    return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review),request.method,viewHeaders);
   }
   if (!owner) {
     if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return response('Forbidden',403,{'Vary':'Cookie'});
   }
-  if (path === '/review') return documentResponse(DOCUMENTS[path],request.method,{'Vary':'Cookie'});
+  if (path === '/review') return documentResponse(DOCUMENTS[path],request.method,viewHeaders);
   if (path === REVIEW_SUMMARY) {
     if (new URL(request.url).search) return reviewJson({error:'Invalid summary request.'},400);
     if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
@@ -91,18 +90,18 @@ async function privateRoute(request,env,path) {
     await recordAccountEvent(db,request,'owner_queue_read',path,Math.floor(Date.now()/1000));
     return reviewJson({items,after:page.results.length>50 ? items.at(-1).id : null});
   }
-  const result = await ownerDecision(request,db,path,principal,owner,ownerArgs);
+  const result = await ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedBody);
   if (path === REVIEW_DECISION && result.status >= 400 && result.status < 500) {
     await recordAccountEvent(db,request,'owner_confirmation_failed',path,Math.floor(Date.now()/1000));
   }
   return result;
 }
 
-async function ownerDecision(request,db,path,principal,owner,ownerArgs) {
+async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedBody) {
   const reauthenticate = () => reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
   if (!owner.fresh) return reauthenticate();
   const issuing = path === REVIEW_OPTIONS;
-  const input = await reviewInput(request, issuing ? 512 : 32768);
+  const input = reviewInput(request,verifiedBody, issuing ? 512 : 32768);
   if (!input || input.id === principal.id) return reviewJson({error:'Invalid access decision.'},400);
   const [previous,next] = DECISIONS.get(input.action);
   const account = await db.prepare("SELECT credential_id,user_handle,public_key,counter FROM account_requests WHERE id=? AND status='active'")
