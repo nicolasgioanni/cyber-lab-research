@@ -293,3 +293,11 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 #review-confirm h2 { margin: 0; font-size: 1.25rem; }
 #review-confirm-details { overflow-wrap: anywhere; }
 #review-confirm::backdrop { background: rgba(0, 0, 0, 0.6); }
+.review-page .security-panel { margin-top: var(--space-5); }
+.security-panel summary { cursor: pointer; font-weight: 600; }
+.security-results { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3) var(--space-4); }
+.security-results dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+@media (max-width: 38rem) {
+  .security-results { grid-template-columns: 1fr; }
+  .security-results dd { text-align: start; margin-bottom: var(--space-3); }
+}

@@ -13,8 +13,15 @@ const DECLINE = '/access/decline';
 const POST_PATHS = [ACCEPT, VERIFY, DECLINE];
 const ACCOUNT_POSTS = new Set(['/api/accounts/register/options', '/api/accounts/register/verify',
   '/api/accounts/login/options', '/api/accounts/login/verify', '/api/accounts/logout']);
+const ACCOUNT_OUTCOMES = {
+  '/api/accounts/login/options': ['login_started','login_start_denied'],
+  '/api/accounts/login/verify': ['signed_in','login_denied'],
+  '/api/accounts/register/options': ['registration_started','registration_start_denied'],
+  '/api/accounts/register/verify': ['registration_requested','registration_denied']
+};
 const ACCOUNT_PAGES = new Set(['/login', '/signup', '/dashboard', '/review']);
 const REVIEW_LIST = '/api/review/requests';
+const REVIEW_SUMMARY = '/api/review/security-summary';
 const REVIEW_DECISION = '/api/review/decision';
 const REVIEW_OPTIONS = REVIEW_DECISION + '/options';
 const COOKIE_PREFIX = '__Host-lab_visit_';
@@ -23,7 +30,10 @@ const HOUR = 3600;
 const NOTICE_TTL = 600;
 const text = new TextEncoder();
 const schemas = new WeakMap();
-const CSP = "default-src 'none'; style-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self'; font-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const sampleWindows = new WeakMap();
+const BASE_CSP = "default-src 'none'; style-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP = BASE_CSP + "; script-src 'self'; frame-src 'none'";
+const TURNSTILE_CSP = BASE_CSP + "; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com";
 
 function response(body, status = 200, headers = {}) {
   return new Response(body, { status, headers: {
@@ -106,11 +116,16 @@ const eventInsert = 'INSERT INTO access_events(at,event,path,ip,country,user_age
 function eventStatement(db, request, event, path, now) {
   return db.prepare(eventInsert + 'VALUES(?,?,?,?,?,?)').bind(...eventFields(request,event,path,now));
 }
-function maintenance(db, now) {
-  // Proofs expire with their parent grants, including when the independent hourly job runs.
+function trimAccessEvents(db, now) {
   return [
     db.prepare('DELETE FROM access_events WHERE at<=?').bind(now - WEEK),
     db.prepare('DELETE FROM access_events WHERE id <= (SELECT max(id)-25000 FROM access_events)'),
+  ];
+}
+function maintenance(db, now) {
+  // Proofs expire with their parent grants, including when the independent hourly job runs.
+  return [
+    ...trimAccessEvents(db, now),
     db.prepare('DELETE FROM admission_grants WHERE expires<=?').bind(now),
     db.prepare('DELETE FROM admission_grants WHERE id <= (SELECT max(id)-25000 FROM admission_grants)'),
     db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now - 90*86400),
@@ -119,6 +134,37 @@ function maintenance(db, now) {
 }
 async function record(db, request, event, path, now) {
   await db.batch([eventStatement(db, request, event, path, now), ...maintenance(db, now)]);
+}
+function routeCategory(path) {
+  if (ACCOUNT_POSTS.has(path)) return path.split('/')[3];
+  if ([REVIEW_LIST,REVIEW_OPTIONS,REVIEW_DECISION,REVIEW_SUMMARY,'/review'].includes(path)) return 'review';
+  if (POST_PATHS.includes(path) || path === '/verify') return 'admission';
+  return ACCOUNT_PAGES.has(path) ? path.slice(1) : 'site';
+}
+async function sampleSecurity(env, event, path) {
+  const route = routeCategory(path);
+  const at = Math.floor(Date.now()/60000)*60;
+  // A fixed vocabulary bounds memory. Concurrent requests in a warm isolate share
+  // the attempt; the D1 primary key deduplicates observations across locations.
+  if (!sampleWindows.has(env)) sampleWindows.set(env,new Map());
+  const windows = sampleWindows.get(env);
+  const key = event + ':' + route;
+  if (windows.get(key) === at) return;
+  windows.set(key,at);
+  try {
+    await env.LAB_EVENTS.prepare('INSERT OR IGNORE INTO security_samples(at,event,route) VALUES(?,?,?)')
+      .bind(at,event,route).run();
+  } catch {
+    // D1 failure or a rollout before schema initialization. Keep error details private.
+    console.warn('Lab security observation unavailable', event, route);
+  }
+}
+async function recordAccountEvent(db,request,event,path,now) {
+  try {
+    await db.batch([eventStatement(db,request,event,path,now), ...trimAccessEvents(db,now)]);
+  } catch {
+    console.warn('Lab account telemetry unavailable.');
+  }
 }
 async function verificationInput(request) {
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
@@ -143,14 +189,7 @@ async function verificationInput(request) {
   } catch { return null; }
 }
 async function verifyBot(request, secret, input, fetcher) {
-  const body = new URLSearchParams({secret, response: input.token});
-  const ip = request.headers.get('CF-Connecting-IP');
-  if (ip) body.set('remoteip', ip);
-  const result = await fetcher('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-    method: 'POST', body, redirect: 'manual', signal: AbortSignal.timeout(8000)
-  });
-  if (!result.ok) throw Error('Verification provider unavailable');
-  const data = await result.json();
+  const data = await LabAccounts.siteverify(request, secret, input.token, fetcher);
   return data.success === true && data.hostname === HOST && data.action === 'lab_admission' &&
     data.cdata === input.keyId;
 }
@@ -229,17 +268,19 @@ async function decline(db, request, now) {
 }
 // Each route group has its own lab-only budget. Only Cloudflare's edge-supplied address
 // identifies the client; the private limiter receives a digest and no request data.
+async function rateStatus(limiter, value) {
+  if (!limiter) return 503;
+  const key = await digest(text.encode(value));
+  return limiter.fetch('https://lab-limiter.internal/check', {
+    method: 'POST', headers: {'X-Lab-Client': key}, redirect: 'manual'
+  }).then(result => result.status, () => 503);
+}
 async function checkAdmissionRate(request, limiter, partition = '') {
   const ip = request.headers.get('CF-Connecting-IP') || '';
-  if (!limiter || !/^[0-9a-f.:]{2,45}$/i.test(ip)) {
-    return response('Lab admission is temporarily unavailable.', 503, {'Retry-After': '10'});
-  }
-  const key = await digest(text.encode(partition + ip.toLowerCase()));
-  const decision = await limiter.fetch('https://lab-limiter.internal/check', {
-    method: 'POST', headers: {'X-Lab-Client': key}, redirect: 'manual'
-  });
-  if (decision.status === 204) return null;
-  if (decision.status === 429) {
+  const status = /^[0-9a-f.:]{2,45}$/i.test(ip) ?
+    await rateStatus(limiter,partition + ip.toLowerCase()) : 503;
+  if (status === 204) return null;
+  if (status === 429) {
     return response('Too many admission requests. Try again in 10 seconds.', 429, {'Retry-After': '10'});
   }
   return response('Lab admission is temporarily unavailable.', 503, {'Retry-After': '10'});
@@ -259,7 +300,8 @@ async function serve(request, env, fetcher) {
   const reviewPost = path === REVIEW_DECISION || path === REVIEW_OPTIONS;
   const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost;
   const logout = path === '/api/accounts/logout';
-  if (path.startsWith('/api/') && !accountPost && !reviewPost && path !== REVIEW_LIST)
+  const reviewRead = path === REVIEW_LIST || path === REVIEW_SUMMARY;
+  if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead)
     return response('Not found',404);
   if (postOnly ? method !== 'POST' : !read)
     return response('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
@@ -268,7 +310,10 @@ async function serve(request, env, fetcher) {
     return response('Forbidden',403);
   if (method === 'POST' && (path === VERIFY || path === ACCEPT || (accountPost && path !== '/api/accounts/logout') || reviewPost)) {
     const limited = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER, reviewPost ? 'review:' : accountPost ? 'accounts:' : '');
-    if (limited) return limited;
+    if (limited) {
+      await sampleSecurity(env, limited.status === 429 ? 'rate_limited' : 'limiter_unavailable', path);
+      return limited;
+    }
   }
   if (read) {
     // Old documents can request a previous fingerprint; only immutable, current bytes are cached.
@@ -284,12 +329,14 @@ async function serve(request, env, fetcher) {
     }
     if (path === '/exit' || PUBLIC_POLICIES.has(path)) return documentResponse(DOCUMENTS[path], method);
     if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
-    if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && path !== REVIEW_LIST) return redirect(gateFor(path));
+    if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && !reviewRead) return redirect(gateFor(path));
   }
   const db = env.LAB_EVENTS;
   if (!db || (!logout && (env.BOT_CONTROL !== 'turnstile' ||
-      !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY)))
+      !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY))) {
+    await sampleSecurity(env,'service_unavailable',path);
     return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'});
+  }
   await prepareDatabase(db);
   const now = Math.floor(Date.now()/1000);
   const deny = async (message, status, headers = {}) => {
@@ -297,11 +344,24 @@ async function serve(request, env, fetcher) {
     return response(message,status,headers);
   };
   if (accountPost) {
-    const onLogout = () => record(db,request,'account_completed',path,now);
-    const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION,onLogout);
-    // Keep credential data out of the security log. A telemetry outage must not hide a completed sign-up.
-    const event = result.ok ? 'account_completed' : 'account_denied';
-    if (!logout) await record(db,request,event,path,now).catch(() => console.error('Account event could not be recorded.'));
+    const onLogout = () => recordAccountEvent(db,request,'signed_out',path,now);
+    let failure = 'service_unavailable';
+    const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION,onLogout,
+      () => { failure = 'provider_unavailable'; });
+    if (result.status >= 500 || result.status === 429) {
+      await sampleSecurity(env,result.status === 429 ? 'rate_limited' : failure,path);
+    } else if (!logout) {
+      const outcomes = ACCOUNT_OUTCOMES[path];
+      const event = result.ok ? outcomes[0] :
+        path === '/api/accounts/login/verify' && result.status !== 403 ? 'login_input_rejected' : outcomes[1];
+      // This separate per-location budget bounds detailed records even across
+      // many source addresses. The underlying authentication decision is final.
+      if (result.ok || await rateStatus(env.LAB_ADMISSION_LIMITER,'denial-log:'+event).catch(() => 503) === 204) {
+        await recordAccountEvent(db,request,event,path,now);
+      } else {
+        await sampleSecurity(env,'denial_log_limited',path);
+      }
+    }
     // Preserve each individual cookie returned by the ceremony and add the site headers.
     const secured = response(result.body, result.status);
     for (const [key,value] of result.headers) {
@@ -311,9 +371,10 @@ async function serve(request, env, fetcher) {
     return secured;
   }
   if (path === '/login' || path === '/signup') {
-    return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method);
+    return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method,
+      {'Content-Security-Policy':TURNSTILE_CSP});
   }
-  if (path === '/dashboard' || path === '/review' || path === REVIEW_LIST || reviewPost) {
+  if (path === '/dashboard' || path === '/review' || reviewRead || reviewPost) {
     return privateRoute(request,env,path);
   }
   if (path === VERIFY) {
@@ -336,7 +397,9 @@ async function serve(request, env, fetcher) {
     const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY);
     // The retired one-hour cookie from the previous site can never authorize a request here.
     const clear = /(?:^|;\s*)__Host-lab_access=/.test(request.headers.get('Cookie') || '');
-    return documentResponse(html,method,clear ? {'Set-Cookie':'__Host-lab_access=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0'} : {});
+    const headers = {'Content-Security-Policy':TURNSTILE_CSP};
+    if (clear) headers['Set-Cookie'] = '__Host-lab_access=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0';
+    return documentResponse(html,method,headers);
   }
   return response('Not found',404);
 }
@@ -344,6 +407,10 @@ async function serve(request, env, fetcher) {
 /* PACK:REVIEW_CODE */
 async function handle(request, env, fetcher = fetch) {
   try { return await serve(request,env,fetcher); }
-  catch { return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'}); }
+  catch (error) {
+    await sampleSecurity(env,error instanceof LabAccounts.TurnstileUnavailable ? 'provider_unavailable' :
+      'service_unavailable',new URL(request.url).pathname);
+    return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'});
+  }
 }
 export default {fetch: (request, env) => handle(request,env)};

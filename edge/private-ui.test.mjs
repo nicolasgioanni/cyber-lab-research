@@ -173,4 +173,23 @@ test('review clears rows and pending decisions when hidden and reads a fresh que
   calls[2].resolve(Response.json({items:[item],after:null}));
   await flush();
   assert.equal(list.childElementCount,0);
+
+  const summary=elements.get('security-summary'), results=elements.get('security-results');
+  document.hidden=false;
+  summary.open=true;
+  summary.dispatchEvent(new Event('toggle'));
+  assert.equal(calls[3].url,'/api/review/security-summary');
+  const counts={asOf:1700000000,lastCleanup:null,cleanupStatus:'unknown',repeatedSignInSources:1,
+    failedOwnerConfirmations:2,permissionChanges:3,queueReads:4,serviceFailureSamples:5,rateLimitSamples:6};
+  calls[3].resolve(Response.json(counts));
+  await flush();
+  assert.equal(results.children[1].textContent,'1');
+  assert.equal(results.children.at(-1).textContent,'Awaiting first report');
+  elements.get('security-refresh').dispatchEvent(new Event('click'));
+  document.hidden=true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(calls[4].options.signal.aborted,true);
+  calls[4].resolve(Response.json(counts));
+  await flush();
+  assert.equal(results.childElementCount,0);
 });

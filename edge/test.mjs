@@ -360,6 +360,109 @@ function accountFixture(e,status,owner=false) {
   return {id,digest,key,cookie:'__Host-lab_account='+secret};
 }
 
+test('owner summary separates sign-in failures, actual sign-ins, provider outages and successful decisions',async()=>{
+  const e=env(), path='/api/review/security-summary';
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), member=accountFixture(e,'active'), pending=accountFixture(e,'pending');
+  const own={cookie:owner.cookie}, json={'Content-Type':'application/json'};
+  assert.equal((await call(e,path)).status,401);
+  assert.equal((await call(e,path,{cookie:member.cookie})).status,403);
+  assert.equal((await call(e,path,{otherHost:'https://test.pages.dev'})).status,403);
+  assert.equal((await call(e,path+'?include=rows',own)).status,400);
+  const initial=await (await call(e,path,own)).json();
+  assert.equal(initial.cleanupStatus,'unknown');
+  assert.equal(initial.lastCleanup,null);
+
+  const login=(stage,body,extra={})=>call(e,'/api/accounts/login/'+stage,
+    {method:'POST',headers:json,body:JSON.stringify(body),...extra});
+  for(let i=0;i<5;i++) assert.equal((await login('verify',{})).status,403);
+  // The old deployment didn't label the cause. Include only its final verify route.
+  const old=e.LAB_EVENTS.engine.prepare("INSERT INTO access_events(at,event,path,ip) VALUES(unixepoch()-60,'account_denied',?,?)");
+  for(let i=0;i<5;i++) {
+    old.run('/api/accounts/login/verify','192.0.2.11');
+    old.run('/api/accounts/register/verify','192.0.2.12');
+    old.run('/api/accounts/login/options','192.0.2.13');
+  }
+  const unavailable=async()=>Response.json({success:false,'error-codes':['internal-error']});
+  assert.equal((await login('options',{token:'fixture-token'},{fetcher:unavailable})).status,503);
+  assert.equal(select(e,"SELECT count(*) n FROM security_samples WHERE event='provider_unavailable'")[0].n,1);
+  const provider=async()=>Response.json({success:true,hostname:new URL(host).hostname,action:'lab_login'});
+  const start=await login('options',{token:'second-fixture'},{fetcher:provider});
+  assert.equal(start.status,200);
+  assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='signed_in'")[0].n,0);
+  const {challenge}=await start.json(), assertion=owner.key.sign(challenge,owner.id,1);
+  assertion.response.userHandle=owner.id;
+  const signed=await login('verify',{credential:assertion},{cookie:start.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ')});
+  assert.equal(signed.status,200);
+  assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='signed_in'")[0].n,1);
+  assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='login_denied'")[0].n,5);
+  await call(e,'/review',{...own,method:'HEAD'});
+  await call(e,'/api/review/requests',{...own,method:'HEAD'});
+  await call(e,'/api/review/requests',own);
+  assert.equal((await reviewPost(e,owner.cookie,'',{id:pending.id,action:'approve'})).status,400);
+  const proof=await preparedReview(e,owner,pending.id,'approve',2);
+  assert.equal((await reviewPost(e,owner.cookie,'',proof)).status,200);
+  const result=await call(e,path,own), summary=await result.json();
+  assert.match(result.headers.get('Cache-Control'),/no-store/);
+  assert.equal(summary.repeatedSignInSources,2);
+  assert.equal(summary.queueReads,1);
+  assert.equal(summary.failedOwnerConfirmations,1);
+  assert.equal(summary.permissionChanges,initial.permissionChanges+1);
+  assert.equal(summary.serviceFailureSamples,1);
+  assert.equal(summary.rateLimitSamples,0);
+  const payload=JSON.stringify(summary);
+  for(const privateValue of ['192.0.2.',owner.id,pending.id,'Synthetic tester',challenge]) assert.ok(!payload.includes(privateValue));
+});
+
+test('observations are bounded by route and minute, expire, and grant no access when telemetry fails',async()=>{
+  const e=env(), limited={fetch:async()=>new Response(null,{status:429})};
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true);
+  e.LAB_ADMISSION_LIMITER=limited;
+  for(const ip of ['192.0.2.81','192.0.2.82','192.0.2.83']) {
+    const result=await call(e,'/access/verify',{method:'POST',headers:{'CF-Connecting-IP':ip}});
+    assert.equal(result.status,429);
+  }
+  const records=select(e,'SELECT * FROM security_samples');
+  assert.equal(records.length,1); assert.equal(records[0].event,'rate_limited'); assert.equal(records[0].route,'admission');
+  assert.deepEqual(Object.keys(records[0]).sort(),['at','event','route']);
+  e.LAB_EVENTS.engine.exec("INSERT INTO security_samples VALUES(0,'rate_limited','review')");
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT count(*) n FROM security_samples WHERE at=0')[0].n,0);
+  const summary=async()=> (await call(e,'/api/review/security-summary',{cookie:owner.cookie})).json();
+  assert.equal((await summary()).cleanupStatus,'current');
+  assert.equal((await summary()).rateLimitSamples,1);
+  e.LAB_EVENTS.engine.exec('UPDATE retention_health SET last_success=unixepoch()-7201');
+  assert.equal((await summary()).cleanupStatus,'stale');
+  // A failed cleanup cannot attest to success. Optional event recording cannot
+  // turn a provider refusal into success, or undo a completed session revocation.
+  e.LAB_EVENTS.engine.exec('DROP TABLE security_samples');
+  await assert.rejects(prune.scheduled(null,e));
+  assert.ok(select(e,'SELECT unixepoch()-last_success gap FROM retention_health')[0].gap>=7201);
+  assert.equal((await call(e,'/api/accounts/login/options',{method:'POST'})).status,429);
+  e.LAB_EVENTS.engine.exec('DROP TABLE access_events');
+  const out=await call(e,'/api/accounts/logout',{method:'POST',cookie:owner.cookie,headers:{'Content-Type':'application/json'},body:'{}'});
+  assert.equal(out.status,204); assert.match(out.headers.get('Set-Cookie'),/Max-Age=0/);
+  assert.equal((await call(e,'/dashboard',{cookie:owner.cookie})).status,303);
+});
+
+test('only documents that render Turnstile allow its scripts and frames', async () => {
+  const e=env();
+  for (const path of ['/verify','/login','/signup']) {
+    const csp=(await call(e,path)).headers.get('Content-Security-Policy');
+    assert.match(csp,/script-src 'self' https:\/\/challenges\.cloudflare\.com;/);
+    assert.match(csp,/frame-src https:\/\/challenges\.cloudflare\.com/);
+  }
+  const owner=accountFixture(e,'active',true);
+  for (const path of ['/dashboard','/review','/access-notice','/privacy','/cookies','/security','/terms','/ai-disclosure','/exit']) {
+    const result=await call(e,path,{cookie:owner.cookie});
+    assert.equal(result.status,200,path);
+    const csp=result.headers.get('Content-Security-Policy');
+    assert.match(csp,/script-src 'self'; frame-src 'none'/);
+    assert.doesNotMatch(csp,/challenges\.cloudflare\.com/);
+  }
+});
+
 test('only the winning owner claim activates a registration', async () => {
   const e=env();
   await call(e,'/login');

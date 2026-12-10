@@ -11,6 +11,29 @@ const DECISIONS = new Map([['approve',['pending','active']], ['deny',['pending',
 function reviewJson(data, status = 200) {
   return response(JSON.stringify(data),status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
 }
+async function securitySummary(db,ownerArgs) {
+  // Legacy account_denied rows did not distinguish the reason. Only the final
+  // login verification path belongs in the rolling sign-in investigation.
+  const row = await db.prepare(`SELECT unixepoch() AS asOf,
+    (SELECT count(*) FROM (
+      SELECT ip FROM access_events
+      WHERE at>unixepoch()-900 AND path='/api/accounts/login/verify'
+      AND event IN ('login_denied','account_denied') AND ip IS NOT NULL AND ip<>''
+      GROUP BY ip HAVING count(*)>=5
+    )) AS repeatedSignInSources,
+    (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_confirmation_failed') AS failedOwnerConfirmations,
+    ((SELECT count(*) FROM account_decisions WHERE at>unixepoch()-86400) +
+     (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_role_changed')) AS permissionChanges,
+    (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_queue_read') AS queueReads,
+    (SELECT count(*) FROM security_samples WHERE at>unixepoch()-86400 AND event IN
+      ('limiter_unavailable','provider_unavailable','service_unavailable')) AS serviceFailureSamples,
+    (SELECT count(*) FROM security_samples WHERE at>unixepoch()-86400 AND event='rate_limited') AS rateLimitSamples,
+    (SELECT last_success FROM retention_health WHERE singleton=1) AS lastCleanup
+    WHERE EXISTS (${OWNER_SESSION})`).bind(...ownerArgs).first();
+  if (!row) return reviewJson({error:'Sign in to continue.'},401);
+  const cleanupStatus = row.lastCleanup === null ? 'unknown' : row.asOf-row.lastCleanup >= 7200 ? 'stale' : 'current';
+  return reviewJson({...row,cleanupStatus});
+}
 
 async function reviewInput(request, maxBytes) {
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
@@ -33,7 +56,10 @@ async function reviewInput(request, maxBytes) {
 async function privateRoute(request,env,path) {
   const doc = path === '/dashboard' || path === '/review';
   const principal = await LabAccounts.sessionPrincipal(request,env);
-  if (!principal) return doc ? redirect('/login') : reviewJson({error:'Sign in to continue.'},401);
+  if (!principal) {
+    if (!doc && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
+    return doc ? redirect('/login') : reviewJson({error:'Sign in to continue.'},401);
+  }
   const db = env.LAB_EVENTS;
   const ownerArgs = [principal.id,principal.sessionDigest];
   const owner = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
@@ -41,8 +67,16 @@ async function privateRoute(request,env,path) {
     const review = owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
     return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review),request.method,{'Vary':'Cookie'});
   }
-  if (!owner) return response('Forbidden',403,{'Vary':'Cookie'});
+  if (!owner) {
+    if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
+    return response('Forbidden',403,{'Vary':'Cookie'});
+  }
   if (path === '/review') return documentResponse(DOCUMENTS[path],request.method,{'Vary':'Cookie'});
+  if (path === REVIEW_SUMMARY) {
+    if (new URL(request.url).search) return reviewJson({error:'Invalid summary request.'},400);
+    if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
+    return securitySummary(db,ownerArgs);
+  }
   if (path === REVIEW_LIST) {
     const params = new URL(request.url).searchParams;
     const status = params.get('status') || 'pending', after = params.get('after') || '';
@@ -54,8 +88,17 @@ async function privateRoute(request,env,path) {
       AND EXISTS (${OWNER_SESSION}) ORDER BY id LIMIT 51`)
       .bind(status,after,principal.id,...ownerArgs).all();
     const items = page.results.slice(0,50);
+    await recordAccountEvent(db,request,'owner_queue_read',path,Math.floor(Date.now()/1000));
     return reviewJson({items,after:page.results.length>50 ? items.at(-1).id : null});
   }
+  const result = await ownerDecision(request,db,path,principal,owner,ownerArgs);
+  if (path === REVIEW_DECISION && result.status >= 400 && result.status < 500) {
+    await recordAccountEvent(db,request,'owner_confirmation_failed',path,Math.floor(Date.now()/1000));
+  }
+  return result;
+}
+
+async function ownerDecision(request,db,path,principal,owner,ownerArgs) {
   const reauthenticate = () => reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
   if (!owner.fresh) return reauthenticate();
   const issuing = path === REVIEW_OPTIONS;

@@ -18,5 +18,13 @@ export default {
       db.prepare('DELETE FROM account_decisions WHERE at<=?').bind(now - 30 * 86400),
       db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now - 90 * 86400)
     ]);
+    // Only the scheduler writes this marker, after every enabled cleanup has succeeded.
+    // An older Pages release may not have installed the observability tables yet.
+    const telemetry = await db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE type='table' AND name='retention_health'").first();
+    if (telemetry) await db.batch([
+      db.prepare('DELETE FROM security_samples WHERE at<=?').bind(now - 7 * 86400),
+      db.prepare('INSERT INTO retention_health(singleton,last_success) VALUES(1,unixepoch()) ' +
+        'ON CONFLICT(singleton) DO UPDATE SET last_success=excluded.last_success')
+    ]);
   }
 };
