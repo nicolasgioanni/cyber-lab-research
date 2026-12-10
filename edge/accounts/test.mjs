@@ -36,7 +36,7 @@ function authenticator() {
   };
 }
 
-function harness() {
+function harness(onLogout) {
   const db = new Database();
   db.engine.exec(schema);
   const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret'};
@@ -49,7 +49,7 @@ function harness() {
   async function post(route, data, cookies = '', rev = revision, extra = {}) {
     const request = new Request(origin + '/api/accounts/' + route,{method:'POST',
       headers:{origin,'Content-Type':'application/json',cookie:cookies,...extra},body:JSON.stringify(data)});
-    const result = await accountApi(request,env,provider,rev);
+    const result = await accountApi(request,env,provider,rev,onLogout);
     assert.match(result.headers.get('cache-control'),/no-store/);
     const keys = result.headers.getSetCookie().filter(c => !c.includes('Max-Age=0;'));
     for (const key of keys) assert.match(key,/; Secure; HttpOnly; SameSite=Strict$/);
@@ -137,15 +137,21 @@ test('cookie and policy are bound to one challenge; stale, expired, duplicated o
 });
 
 test('owner transitions, session expiry, logout and retention',async () => {
-  const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
+  let logouts = 0;
+  const h = harness(() => { logouts++; }), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
   h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
   const first = await signIn(h,auth,handle,1);
   assert.equal((await h.post('logout',{},first.cookie)).status,204);
   assert.equal(await h.principal(first.cookie),null);
+  assert.equal((await h.post('logout',{},first.cookie)).status,204);
+  assert.equal((await h.post('logout',{})).status,204);
+  assert.equal(logouts,1);
   const second = await signIn(h,auth,handle,2);
   assert.equal(await authorizedSession(new Request(origin + '/dashboard',{headers:{cookie:second.cookie}}),h.env),true);
   h.db.engine.exec('UPDATE account_sessions SET expires_at=0');
   assert.equal(await h.principal(second.cookie),null);
+  assert.equal((await h.post('logout',{},second.cookie)).status,204);
+  assert.equal(logouts,1);
   const pending = await makeAccount(h,authenticator());
   h.db.engine.prepare('UPDATE account_requests SET expires_at=0 WHERE id=?').run(pending.id);
   assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(pending.id));
@@ -195,4 +201,25 @@ test('options handle two simultaneous tabs and cap abandoned cookies and cleanup
   assert.equal(clears.length,16);
   assert.ok(clears.every(c=>c.includes('Max-Age=0;')));
   assert.ok(Buffer.byteLength(clears.join('\n')) < 2048);
+});
+
+test('a concurrent sign-in that loses a counter race preserves the other active sessions', {timeout:5000}, async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  for (let count=1; count<=10; count++) assert.equal((await signIn(h,auth,handle,count)).status,200);
+  const logins=await Promise.all([h.start('login'),h.start('login')]);
+  // Both genuine assertions read the same previous counter. Commit their independent
+  // login transactions together to check the normal response to concurrent sign-ins.
+  let arrivals=0, release;
+  const ready=new Promise(resolve => { release=resolve; });
+  const commit=h.db.batch.bind(h.db);
+  h.db.batch=async statements => {
+    if (++arrivals===2) release();
+    await ready;
+    return commit(statements);
+  };
+  const responses=await Promise.all(logins.map((login,i) => h.post('login/verify',
+    {credential:auth.login(login.body,handle,11+i)},login.cookie)));
+  assert.deepEqual(responses.map(r=>r.status).sort(),[200,403]);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions WHERE account_id=?').get(id).n,10);
 });

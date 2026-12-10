@@ -41,6 +41,21 @@ BEGIN
     SELECT 1 FROM account_requests WHERE id = NEW.account_id AND status = 'active'
   );
 END;
+CREATE TRIGGER IF NOT EXISTS account_owner_new_session
+AFTER INSERT ON account_owner
+BEGIN
+  DELETE FROM account_sessions WHERE account_id=NEW.account_id;
+END;
+CREATE TRIGGER IF NOT EXISTS account_owner_transfer_session
+AFTER UPDATE OF account_id ON account_owner
+WHEN OLD.account_id<>NEW.account_id
+BEGIN
+  SELECT RAISE(ABORT, 'Transfer requires an active account')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM account_requests WHERE id=NEW.account_id AND status='active'
+  );
+  DELETE FROM account_sessions WHERE account_id IN (OLD.account_id,NEW.account_id);
+END;
 CREATE TABLE IF NOT EXISTS account_review_log (
   id TEXT PRIMARY KEY,
   at INTEGER NOT NULL,
@@ -49,3 +64,14 @@ CREATE TABLE IF NOT EXISTS account_review_log (
   decision TEXT NOT NULL CHECK (decision IN ('approve', 'deny', 'revoke'))
 );
 CREATE INDEX IF NOT EXISTS account_review_log_at ON account_review_log(at);
+
+CREATE TABLE IF NOT EXISTS account_review_challenges (
+  challenge TEXT PRIMARY KEY NOT NULL,
+  session_digest TEXT NOT NULL REFERENCES account_sessions(digest) ON DELETE CASCADE,
+  actor TEXT NOT NULL REFERENCES account_requests(id) ON DELETE CASCADE,
+  target TEXT NOT NULL REFERENCES account_requests(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','deny','revoke')),
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_review_challenges_expiry ON account_review_challenges(expires_at);
+CREATE INDEX IF NOT EXISTS account_review_challenges_session ON account_review_challenges(session_digest);

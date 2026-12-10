@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/assets/study.css">
   <script src="/assets/theme.js"></script><script defer src="/assets/accounts.js"></script>
 </head>
-<body class="signup-page" data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="1afbc2e45889279c">
+<body class="signup-page" data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="30b0556f2c661670">
 <div class="site-shell" data-glass-effects="true">
   <a class="lab-skip-link" href="#lab-main">Skip to content</a>
   <header class="blob-header" data-header-state="expanded">
@@ -48,17 +48,17 @@
       <h1 class="page-title" id="account-heading">Request access</h1>
       <p class="page-description">Create a passkey and submit your request to the lab owner for review.</p>
     </div>
-    <form id="account-form" class="account-form" data-action="register" method="post">
+    <form id="account-form" class="account-form" data-action="register" method="post" autocomplete="off">
       <fieldset id="request-fields" class="account-fields">
   <legend class="account-legend">Access request</legend>
   <label for="request-label">Request label</label>
   <p class="account-hint" id="request-label-hint">Choose an alias the lab owner can recognize. This label is unverified.</p>
-  <input type="text" id="request-label" name="label" autocomplete="off" autocapitalize="none" minlength="2" maxlength="128" required aria-describedby="request-label-hint">
-  <label class="account-agreement"><input type="checkbox" id="request-terms" required><span>I agree to the <a href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Conditions</a> and acknowledge the <a href="/access-notice" target="_blank" rel="noopener noreferrer">Access Notice</a>.</span></label>
+  <input type="text" id="request-label" name="label" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="2" maxlength="128" required aria-describedby="request-label-hint">
+  <label class="account-agreement"><input type="checkbox" id="request-terms" autocomplete="off" required><span>I agree to the <a href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Conditions</a> and acknowledge the <a href="/access-notice" target="_blank" rel="noopener noreferrer">Access Notice</a>.</span></label>
 </fieldset>
 
       <div id="account-widget"></div>
-      <p class="account-feedback" id="account-status" role="status">Checking your browser…</p>
+      <p class="account-feedback" id="account-status" role="status">Cloudflare is checking your browser…</p>
       <div class="engine-actions">
         <button type="submit" id="account-submit" class="glass-button glass-button--primary hover-base-1 hover-base-1--solid" disabled>Continue</button>
         <button type="button" id="account-retry" class="glass-button glass-button--secondary hover-base-1" hidden>Restart browser check</button>
@@ -69,7 +69,7 @@
   <h1 class="page-title" id="receipt-title" tabindex="-1">Pending owner review</h1>
   <p>Save your request ID. Share it with the lab owner through your established contact channel to identify this request. You can sign in once the owner approves it. Pending requests expire after 14 days.</p>
   <label for="request-id">Request ID</label>
-  <textarea id="request-id" class="account-id" rows="2" readonly spellcheck="false"></textarea>
+  <textarea id="request-id" class="account-id" rows="2" autocomplete="off" readonly spellcheck="false"></textarea>
   <button type="button" class="glass-button glass-button--secondary hover-base-1" id="copy-request">Copy request ID</button>
   <p class="account-feedback" id="copy-feedback" role="status"></p>
 </section>

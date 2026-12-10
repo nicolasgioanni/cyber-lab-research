@@ -279,3 +279,17 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
   color: var(--color-ink-strong);
 }
 .review-page .workspace-panel button[aria-pressed="true"] { background: var(--color-control-surface); border-color: var(--color-accent); }
+
+#review-confirm {
+  width: min(28rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: var(--space-6);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+  color: var(--color-ink-strong);
+}
+#review-confirm h2 { margin: 0; font-size: 1.25rem; }
+#review-confirm-details { overflow-wrap: anywhere; }
+#review-confirm::backdrop { background: rgba(0, 0, 0, 0.6); }

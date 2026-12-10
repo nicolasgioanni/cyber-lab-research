@@ -1,6 +1,6 @@
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync,sign as signFixture} from 'node:crypto';
 import {mkdtempSync,readFileSync,writeFileSync,existsSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -234,6 +234,30 @@ test('a missing or unavailable rate-limit service fails closed only where requir
   assert.equal((await call(e,'/verify')).status,200);
 });
 
+test('rejected routing and anonymous exit actions leave the lab event log untouched',async()=>{
+  const e=env();
+  await call(e,'/login');
+  const count=()=>select(e,'SELECT count(*) AS n FROM access_events')[0].n;
+  assert.equal((await call(e,'/access/accept',{method:'PUT'})).status,405);
+  assert.equal((await call(e,'/access/verify',{method:'POST',origin:'https://example.org'})).status,403);
+  assert.equal((await call(e,'/access/decline',{method:'POST'})).status,204);
+  assert.equal((await call(e,'/api/missing')).status,404);
+  delete e.TURNSTILE_SECRET_KEY;
+  delete e.LAB_ADMISSION_LIMITER;
+  const logout=await call(e,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  assert.equal(logout.status,204);
+  assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
+  assert.equal(count(),0);
+});
+
+test('a full visit log budget still serves the entry page and preserves the admission budget',async()=>{
+  const e=env();
+  e.LAB_ADMISSION_LIMITER=localAdmissionLimiter(()=>1000);
+  for (let visit=0;visit<21;visit++) assert.equal((await call(e,'/verify')).status,200);
+  assert.equal(select(e,"SELECT count(*) AS n FROM access_events WHERE event='verification_opened'")[0].n,20);
+  assert.equal((await issue(e,await identity())).status,200);
+});
+
 test('only published policy documents open without admission, including during an outage', async () => {
   const routes = ['/access-notice','/privacy','/cookies','/terms','/security','/ai-disclosure'];
   for (const path of routes) {
@@ -287,19 +311,53 @@ test('upgrades legacy events, verifies the displayed policy revision, and preser
   assert.equal(select(e,"SELECT policy_revision FROM access_events WHERE event='accepted' ORDER BY id DESC")[0].policy_revision,n.policyRevision);
 });
 
-// Use synthetic session records to exercise the deployed router and owner transaction.
-// The account module tests separately create and verify genuine WebAuthn signatures.
+// This ephemeral P-256 test authenticator signs the actual Worker challenges.
+function reviewAuthenticator() {
+  const {privateKey,publicKey} = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const jwk = publicKey.export({format:'jwk'});
+  // COSE EC2 / ES256, P-256 curve, followed by its two 32-byte coordinates.
+  const cose = Buffer.concat([Buffer.from('a5010203262001215820','hex'),Buffer.from(jwk.x,'base64url'),
+    Buffer.from('225820','hex'),Buffer.from(jwk.y,'base64url')]);
+  return {publicKey:cose.toString('base64url'), sign(challenge,id,counter,flags=5) {
+    const client = Buffer.from(JSON.stringify({type:'webauthn.get',origin:host,challenge}));
+    const state = Buffer.alloc(5);
+    state[0] = flags;
+    state.writeUInt32BE(counter,1);
+    const auth = Buffer.concat([createHash('sha256').update(new URL(host).hostname).digest(),state]);
+    const data = Buffer.concat([auth,createHash('sha256').update(client).digest()]);
+    return {type:'public-key',id,rawId:id,clientExtensionResults:{},
+      response:{clientDataJSON:client.toString('base64url'),authenticatorData:auth.toString('base64url'),
+        signature:signFixture('sha256',data,privateKey).toString('base64url'),userHandle:null}};
+  }};
+}
+
+function reviewPost(e,cookie,path,body,overrides={}) {
+  return call(e,'/api/review/decision'+path,{cookie,method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body),...overrides});
+}
+
+async function preparedReview(e,owner,id,action,counter,flags) {
+  const decision = {id,action};
+  const res = await reviewPost(e,owner.cookie,'/options',decision);
+  assert.equal(res.status,200);
+  const options = await res.json();
+  assert.equal(options.userVerification,'required');
+  assert.equal(options.allowCredentials[0].id,owner.id);
+  return {...decision,challenge:options.challenge,credential:owner.key.sign(options.challenge,owner.id,counter,flags)};
+}
+
 function accountFixture(e,status,owner=false) {
   const id = crypto.randomUUID(), now = Math.floor(Date.now()/1000);
   const secret = createHash('sha256').update('test session ' + id).digest('base64url');
   const digest = createHash('sha256').update(secret).digest('base64url');
   const sql = e.LAB_EVENTS.engine;
+  const key = owner ? reviewAuthenticator() : null;
   sql.prepare(`INSERT INTO account_requests
     (id,label,user_handle,credential_id,public_key,counter,policy_revision,created_at,expires_at,status)
-    VALUES (?,?,?,?,?,0,'test policy',?,?,?)`).run(id,'Synthetic tester',id,id,'test',now,now+300,status);
-  if (status==='active') sql.prepare('INSERT INTO account_sessions VALUES(?,?,?,?)').run(digest,id,now,now+3600);
+    VALUES (?,?,?,?,?,0,'test policy',?,?,?)`).run(id,'Synthetic tester',id,id,key?.publicKey || 'test',now,now+300,status);
   if (owner) sql.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(id);
-  return {id,digest,cookie:'__Host-lab_account='+secret};
+  if (status==='active') sql.prepare('INSERT INTO account_sessions VALUES(?,?,?,?)').run(digest,id,now,now+3600);
+  return {id,digest,key,cookie:'__Host-lab_account='+secret};
 }
 
 test('only the winning owner claim activates a registration', async () => {
@@ -377,25 +435,94 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   const list=await (await call(e,'/api/review/requests',opts)).json();
   assert.equal(list.items.length,2);
   assert.deepEqual(Object.keys(list.items[0]).sort(),['created_at','id','label','status']);
-  const decide=(id,action,overrides={})=>call(e,'/api/review/decision',{...opts,method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({id,action}),...overrides});
-  assert.equal((await decide(applicant.id,'approve',{origin:'https://other.example'})).status,403);
-  assert.equal((await decide(owner.id,'revoke')).status,400);
-  const pair=await Promise.all([decide(applicant.id,'approve'),decide(applicant.id,'approve')]);
+  const decide=(body,overrides={}) => reviewPost(e,owner.cookie,'',body,overrides);
+  const plain = {id:applicant.id,action:'approve'};
+  assert.equal((await decide(plain,{origin:'https://other.example'})).status,403);
+  assert.equal((await decide({id:owner.id,action:'revoke'})).status,400);
+  const approval = await preparedReview(e,owner,applicant.id,'approve',1);
+  assert.equal((await decide(plain)).status,400);
+  assert.equal((await decide({...approval,action:'deny'})).status,409);
+  assert.equal((await decide({...approval,id:denied.id})).status,409);
+  const pair=await Promise.all([decide(approval),decide(approval)]);
   assert.deepEqual(pair.map(x=>x.status).sort(),[200,409]);
-  assert.equal((await decide(denied.id,'deny')).status,200);
-  assert.equal((await decide(denied.id,'approve')).status,409);
+  assert.equal((await decide(approval)).status,409);
+  assert.equal((await decide(await preparedReview(e,owner,denied.id,'deny',2))).status,200);
+  assert.equal((await reviewPost(e,owner.cookie,'/options',{id:denied.id,action:'approve'})).status,409);
   e.LAB_EVENTS.engine.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+60)').run(applicant.digest,applicant.id);
   assert.equal((await call(e,'/dashboard',{cookie:applicant.cookie})).status,200);
-  assert.equal((await decide(applicant.id,'revoke',{cookie:applicant.cookie})).status,403);
+  const revoke = await preparedReview(e,owner,applicant.id,'revoke',3);
+  assert.equal((await decide(revoke,{cookie:applicant.cookie})).status,403);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch()-601 WHERE digest=?').run(owner.digest);
-  assert.equal((await decide(applicant.id,'revoke')).status,401);
+  assert.equal((await decide(revoke)).status,401);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch() WHERE digest=?').run(owner.digest);
-  assert.equal((await decide(applicant.id,'revoke')).status,200);
+  assert.equal((await decide(revoke)).status,200);
   assert.equal((await call(e,'/dashboard',{cookie:applicant.cookie})).status,303);
   assert.deepEqual(select(e,'SELECT actor,decision FROM account_review_log ORDER BY rowid').map(row=>[row.actor,row.decision]),
     [[owner.id,'approve'],[owner.id,'deny'],[owner.id,'revoke']]);
   const logout=await call(e,'/api/accounts/logout',{...opts,method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(logout.status,204); assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
   assert.equal((await call(e,'/api/review/requests',opts)).status,401);
+});
+
+test('assigning and transferring the owner role requires a fresh sign-in',async () => {
+  const e=env();
+  await call(e,'/login');
+  const db=e.LAB_EVENTS.engine;
+  const original=accountFixture(e,'active'), replacement=accountFixture(e,'active'), pending=accountFixture(e,'pending');
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(original.id);
+  assert.equal((await call(e,'/review',{cookie:original.cookie})).status,303);
+  db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(original.digest,original.id);
+  assert.equal((await call(e,'/review',{cookie:original.cookie})).status,200);
+  const transfer=db.prepare('UPDATE account_owner SET account_id=? WHERE singleton=1');
+  assert.throws(() => transfer.run(pending.id),/active account/);
+  assert.equal((await call(e,'/review',{cookie:original.cookie})).status,200);
+  transfer.run(replacement.id);
+  for (const previous of [original,replacement]) {
+    assert.equal((await call(e,'/dashboard',{cookie:previous.cookie})).status,303);
+    assert.equal((await call(e,'/api/review/requests',{cookie:previous.cookie})).status,401);
+  }
+  db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(replacement.digest,replacement.id);
+  assert.equal((await call(e,'/review',{cookie:replacement.cookie})).status,200);
+});
+
+test('owner freshness is checked at transaction time as the database clock crosses the deadline',async () => {
+  const e=env();
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending');
+  const db=e.LAB_EVENTS;
+  let clock=Math.floor(Date.now()/1000);
+  db.engine.function('unixepoch',() => clock);
+  const proof=await preparedReview(e,owner,applicant.id,'approve',1);
+  const commit=db.batch.bind(db);
+  db.batch=items => {
+    clock+=601;
+    return commit(items);
+  };
+  const res=await call(e,'/api/review/decision',{cookie:owner.cookie,method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(proof)});
+  assert.equal(res.status,401);
+  assert.equal((await res.json()).reauthenticate,true);
+  assert.equal(db.engine.prepare('SELECT status FROM account_requests WHERE id=?').get(applicant.id).status,'pending');
+  assert.equal(db.engine.prepare('SELECT count(*) n FROM account_review_log').get().n,0);
+});
+
+test('owner confirmation requires user verification, a live challenge and the issuing session', async () => {
+  const e=env();
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending');
+  const invalid=await preparedReview(e,owner,applicant.id,'approve',1,1);
+  assert.equal((await reviewPost(e,owner.cookie,'',invalid)).status,400);
+  const proof=await preparedReview(e,owner,applicant.id,'approve',1);
+  const other=accountFixture(e,'pending');
+  e.LAB_EVENTS.engine.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+60)').run(other.digest,owner.id);
+  assert.equal((await reviewPost(e,other.cookie,'',proof)).status,409);
+  e.LAB_EVENTS.engine.prepare('UPDATE account_review_challenges SET expires_at=unixepoch()-1').run();
+  assert.equal((await reviewPost(e,owner.cookie,'',proof)).status,409);
+  // Unusable proofs may remain stored until a new issuance or parent session cleanup.
+  assert.ok(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n > 0);
+  e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET expires_at=unixepoch()-1 WHERE digest=?').run(owner.digest);
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n,0);
+  assert.equal(select(e,'SELECT status FROM account_requests WHERE id=?',applicant.id)[0].status,'pending');
+  assert.equal(select(e,'SELECT count(*) AS n FROM account_review_log')[0].n,0);
 });

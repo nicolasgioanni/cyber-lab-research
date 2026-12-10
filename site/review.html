@@ -44,9 +44,17 @@
   <section class="glass-surface glass-surface--strong workspace-panel" aria-labelledby="review-title">
     <a href="/dashboard" class="lab-title-link">Dashboard</a>
     <h1 class="page-title" id="review-title">Access requests</h1>
-    <p class="page-description">Match the full request ID with the person who contacted you before approving access. Each applicant chooses their own label.</p>
+    <p class="page-description">Match the full request ID with the person who contacted you before approving access. Each applicant chooses their own label. Confirm each decision with your passkey.</p>
     <p id="review-status" role="status" class="account-feedback"></p>
     <div id="review-list"></div>
+    <dialog id="review-confirm" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-details">
+      <h2 id="review-confirm-title">Confirm access decision</h2>
+      <p id="review-confirm-details"></p>
+      <div class="engine-actions">
+        <button id="review-cancel" type="button" autofocus>Cancel</button>
+        <button id="review-apply" type="button" disabled>Confirm with passkey</button>
+      </div>
+    </dialog>
   </section>
 </div>
 </main>

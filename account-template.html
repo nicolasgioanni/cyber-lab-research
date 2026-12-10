@@ -4,10 +4,10 @@
       <h1 class="page-title" id="account-heading">{{ACCOUNT_TITLE}}</h1>
       <p class="page-description">{{ACCOUNT_DESCRIPTION}}</p>
     </div>
-    <form id="account-form" class="account-form" data-action="{{ACTION}}" method="post">
+    <form id="account-form" class="account-form" data-action="{{ACTION}}" method="post" autocomplete="off">
       {{ACCOUNT_FIELDS}}
       <div id="account-widget"></div>
-      <p class="account-feedback" id="account-status" role="status">Checking your browser…</p>
+      <p class="account-feedback" id="account-status" role="status">Cloudflare is checking your browser…</p>
       <div class="engine-actions">
         <button type="submit" id="account-submit" class="glass-button glass-button--primary hover-base-1 hover-base-1--solid" disabled>Continue</button>
         <button type="button" id="account-retry" class="glass-button glass-button--secondary hover-base-1" hidden>Restart browser check</button>
