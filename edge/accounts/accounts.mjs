@@ -3,6 +3,8 @@ import {
   verifyAuthenticationResponse, verifyRegistrationResponse,
 } from '@simplewebauthn/server';
 import { decodeAttestationObject, isoBase64URL } from '@simplewebauthn/server/helpers';
+import { browserKeyId, consumeSessionProof, sessionChallenge } from './session.mjs';
+export { consumeSessionProof };
 
 const RP = 'lab.nicolasmgioanni.dev';
 const ORIGIN = 'https://' + RP;
@@ -120,6 +122,8 @@ async function options(request, env, data, kind, fetcher, revision) {
     if (!/^[\p{L}\p{N}][\p{L}\p{N} ._'’-]{1,63}$/u.test(label))
       reject(400, 'Use a request name of 2 to 64 letters, numbers, spaces, or simple punctuation.');
   }
+  const keyId = kind === 'login' ? await browserKeyId(data.publicKey) : null;
+  if (kind === 'login' && !keyId) reject(400, 'A valid browser session key is required.');
   const abandoned = abandonedCookies(request);
   const clear = abandoned.slice(0,16).map(name => cookie(name,'',0));
   if (abandoned.length > 16) return reply(429,{error:'Too many unfinished checks. Try again.'},clear);
@@ -133,11 +137,18 @@ async function options(request, env, data, kind, fetcher, revision) {
         authenticatorSelection:{residentKey:'required', userVerification:'required'}})
     : await generateAuthenticationOptions({rpID:RP, userVerification:'required', timeout:120000});
   const secret = opaque();
-  const result = await db.prepare(
+  const cookieHash = await hash(secret);
+  const insert = db.prepare(
     'INSERT OR IGNORE INTO account_challenges(challenge,cookie_hash,token_hash,kind,label,user_handle,policy_revision,expires_at)' +
     ' SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM account_challenges WHERE kind=?) < 1500'
-  ).bind(config.challenge, await hash(secret), await hash(data.token), kind, label, config.user?.id || null,
-    kind === 'register' ? revision : null, now + CHALLENGE_AGE, kind).run();
+  ).bind(config.challenge,cookieHash,await hash(data.token),kind,label,config.user?.id || null,
+    kind === 'register' ? revision : null,now + CHALLENGE_AGE,kind);
+  const result = kind === 'register' ? await insert.run() : (await db.batch([
+    insert,
+    db.prepare('INSERT INTO account_login_keys(challenge,public_key,key_id)' +
+      ' SELECT challenge,?,? FROM account_challenges WHERE challenge=? AND cookie_hash=?')
+      .bind(data.publicKey,keyId,config.challenge,cookieHash),
+  ]))[0];
   if (!result.meta.changes) reject(429, 'Request another browser check and try again shortly.');
   return reply(200, config, [...clear, cookie(CHALLENGE_COOKIE + config.challenge, secret, CHALLENGE_AGE)]);
 }
@@ -214,12 +225,19 @@ async function login(request, db, row, credential) {
   // prevents minting a session, even when two independent challenges finish together.
   const results = await db.batch([
     db.prepare('INSERT INTO account_sessions(digest,account_id,authenticated_at,expires_at)' +
-      " SELECT ?,id,unixepoch(),unixepoch()+? FROM account_requests WHERE id=? AND status='active' AND counter=?")
-      .bind(digest,SESSION_AGE,account.id,account.counter),
-    db.prepare("UPDATE account_requests SET counter=? WHERE id=? AND counter=? AND status='active'")
-      .bind(newCounter,account.id,account.counter),
-    db.prepare('DELETE FROM account_sessions WHERE digest=? AND EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)')
-      .bind(old ? await hash(old) : '',digest),
+      " SELECT ?,id,unixepoch(),unixepoch()+? FROM account_requests WHERE id=? AND status='active' AND counter=?" +
+      ' AND EXISTS(SELECT 1 FROM account_login_keys k JOIN account_challenges c ON c.challenge=k.challenge' +
+      " WHERE k.challenge=? AND c.kind='login' AND c.consumed=1 AND c.expires_at>unixepoch())")
+      .bind(digest,SESSION_AGE,account.id,account.counter,row.challenge),
+    db.prepare('INSERT INTO account_session_keys(session_digest,public_key,key_id,challenge_key)' +
+      ' SELECT ?,public_key,key_id,? FROM account_login_keys WHERE challenge=?' +
+      ' AND EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)')
+      .bind(digest,opaque(),row.challenge,digest),
+    db.prepare("UPDATE account_requests SET counter=? WHERE id=? AND counter=? AND status='active'" +
+      ' AND EXISTS(SELECT 1 FROM account_session_keys WHERE session_digest=?)')
+      .bind(newCounter,account.id,account.counter,digest),
+    db.prepare('DELETE FROM account_sessions WHERE digest=? AND account_id=? AND EXISTS(SELECT 1 FROM account_session_keys WHERE session_digest=?)')
+      .bind(old ? await hash(old) : '',account.id,digest),
     db.prepare('DELETE FROM account_sessions WHERE EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)' +
       ' AND digest IN (SELECT digest FROM account_sessions WHERE account_id=? AND digest<>?' +
       ' ORDER BY authenticated_at DESC,rowid DESC LIMIT -1 OFFSET 9)').bind(digest,account.id,digest),
@@ -249,15 +267,28 @@ async function verify(request, env, data, kind, revision) {
   }
 }
 
-export async function sessionPrincipal(request, env) {
+// A cookie locates an unverified binding; possession of it does not authorize private reads.
+export async function lookupSessionBinding(request, env) {
   if (new URL(request.url).origin !== ORIGIN) return null;
   const secret = readCookie(request, COOKIE);
   if (!secret) return null;
-  return env.LAB_EVENTS.prepare('SELECT r.id,s.authenticated_at AS authenticatedAt,s.digest AS sessionDigest FROM account_sessions s' +
+  return env.LAB_EVENTS.prepare('SELECT r.id,s.authenticated_at AS authenticatedAt,s.digest AS sessionDigest,' +
+    ' k.public_key AS publicKey,k.key_id AS keyId,k.challenge_key AS challengeKey FROM account_sessions s' +
+    ' JOIN account_session_keys k ON k.session_digest=s.digest' +
     " JOIN account_requests r ON r.id=s.account_id WHERE s.digest=? AND s.expires_at>unixepoch() AND r.status='active'")
     .bind(await hash(secret)).first();
 }
-export async function authorizedSession(request, env) { return !!(await sessionPrincipal(request,env)); }
+
+export async function issueSessionChallenge(request,env) {
+  try {
+    await input(request,256);
+    const binding = await lookupSessionBinding(request,env);
+    return binding ? reply(200,await sessionChallenge(binding)) : reply(401,{error:'Sign in to continue.'});
+  } catch (error) {
+    if (error instanceof Rejection) return reply(error.status,{error:error.message});
+    throw error;
+  }
+}
 
 export async function accountApi(request, env, fetcher = fetch, policyRevision, onLogout, onProviderFailure) {
   const url = new URL(request.url);
@@ -269,17 +300,20 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision, 
     return reply(403,{error:'A same-origin request is required.'});
   const [kind,stage] = url.pathname.slice(PREFIX.length).split('/');
   try {
-    const data = await input(request,stage === 'verify' ? 32768 : 4096);
-    if (stage === 'options') return await options(request,env,data,kind,fetcher,policyRevision);
-    if (stage === 'verify') return await verify(request,env,data,kind,policyRevision);
-    const secret = readCookie(request,COOKIE);
-    if (secret) {
-      const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest=? AND expires_at>unixepoch()')
-        .bind(await hash(secret)).run();
-      if (revoked.meta.changes && onLogout) {
-        // Session revocation has committed. A telemetry outage must not block the browser cookie deletion.
-        try { await onLogout(); } catch { console.error('Logout event could not be recorded.'); }
-      }
+    if (kind !== 'logout') {
+      const data = await input(request,stage === 'verify' ? 32768 : 4096);
+      if (stage === 'options') return await options(request,env,data,kind,fetcher,policyRevision);
+      return await verify(request,env,data,kind,policyRevision);
+    }
+    const binding = await lookupSessionBinding(request,env);
+    const proof = binding && await consumeSessionProof(request,env.LAB_EVENTS,binding);
+    if (!proof) return reply(401,{error:'Confirm this browser session to sign out.'});
+    await input(new Request(request.url,{method:'POST',headers:request.headers,body:proof}),4096);
+    const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest=? AND expires_at>unixepoch()')
+      .bind(binding.sessionDigest).run();
+    if (revoked.meta.changes && onLogout) {
+      // Session revocation has committed. A telemetry outage must not block the browser cookie deletion.
+      try { await onLogout(); } catch { console.error('Logout event could not be recorded.'); }
     }
     return reply(204,null,[cookie(COOKIE,'',0)]);
   } catch (e) {

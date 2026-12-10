@@ -4,13 +4,24 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { Database } from '../local-db.mjs';
-import { accountApi, sessionPrincipal, authorizedSession, pruneAccounts } from './accounts.mjs';
+import { accountApi, lookupSessionBinding, pruneAccounts, issueSessionChallenge } from './accounts.mjs';
 
 const host = 'lab.nicolasmgioanni.dev', origin = 'https://' + host;
 const revision = 'test.revision';
 const bytes = value => Buffer.from(value).toString('base64url');
 const sha = value => createHash('sha256').update(value).digest();
 const schema = readFileSync(new URL('../account-schema.sql',import.meta.url),'utf8');
+
+function browserKey() {
+  const pair = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const jwk = pair.publicKey.export({format:'jwk'});
+  const raw = Buffer.concat([Buffer.from([4]),Buffer.from(jwk.x,'base64url'),Buffer.from(jwk.y,'base64url')]);
+  return {publicKey:raw.toString('base64'),keyId:sha(raw).toString('hex'),headers(nonce, method, route, body) {
+    const message = JSON.stringify(['lab-session-v1',nonce,method,origin + route,sha(body).toString('hex')]);
+    return {'X-Lab-Nonce':nonce,'X-Lab-Signature':sign('sha256',Buffer.from(message),
+      {key:pair.privateKey,dsaEncoding:'ieee-p1363'}).toString('base64')};
+  }};
+}
 
 function authenticator() {
   const {publicKey,privateKey} = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
@@ -37,7 +48,7 @@ function authenticator() {
 }
 
 function harness(onLogout) {
-  const db = new Database();
+  const db = new Database(), browser = browserKey();
   db.engine.exec(schema);
   const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret'};
   const provider = async (url, init) => {
@@ -56,10 +67,14 @@ function harness(onLogout) {
     return {headers:result.headers,status:result.status,body:result.status === 204 ? null : await result.json(),cookie:keys.map(c => c.split(';')[0]).join('; ')};
   }
   function start(kind, other = {}) {
-    return post(kind + '/options',{label:'Example Researcher',policyRevision:revision,token:'lab_' + kind + '.' + randomUUID(),...other});
+    return post(kind + '/options',{label:'Example Researcher',publicKey:browser.publicKey,policyRevision:revision,token:'lab_' + kind + '.' + randomUUID(),...other});
   }
-  const principal = cookie => sessionPrincipal(new Request(origin + '/dashboard',{headers:{cookie}}),env);
-  return {db,env,post,start,principal};
+  const binding = cookie => lookupSessionBinding(new Request(origin + '/dashboard',{headers:{cookie}}),env);
+  async function challenge(cookie) {
+    return issueSessionChallenge(new Request(origin + '/api/session/challenge',{method:'POST',
+      headers:{cookie,origin,'Content-Type':'application/json'},body:'{}'}),env);
+  }
+  return {db,env,post,start,binding,challenge,browser};
 }
 async function makeAccount(h, auth) {
   const start = await h.start('register');
@@ -84,7 +99,7 @@ async function signIn(h, auth, handle, count, flags) {
 
 test('verified registration is pending; only an approved passkey can open a session, revocation is immediate',async () => {
   const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
-  assert.equal((await h.principal('')),null);
+  assert.equal((await h.binding('')),null);
   assert.equal((await signIn(h,auth,handle)).status,403);
   h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
   const wrongKey = authenticator(), start = await h.start('login');
@@ -97,15 +112,15 @@ test('verified registration is pending; only an approved passkey can open a sess
   const member = await signIn(h,auth,handle);
   assert.equal(member.status,200);
   assert.equal(member.body.status,'active');
-  const principal = await h.principal(member.cookie);
+  const principal = await h.binding(member.cookie);
   assert.equal(principal.id,id);
   assert.ok(Math.abs(Date.now()/1000 - principal.authenticatedAt) < 5);
   assert.equal(principal.sessionDigest,sha(member.cookie.split('=')[1]).toString('base64url'));
-  assert.equal(await h.principal(member.cookie + '; ' + member.cookie),null);
-  assert.equal(await sessionPrincipal(new Request('https://example.org/',{headers:{cookie:member.cookie}}),h.env),null);
+  assert.equal(await h.binding(member.cookie + '; ' + member.cookie),null);
+  assert.equal(await lookupSessionBinding(new Request('https://example.org/',{headers:{cookie:member.cookie}}),h.env),null);
   assert.equal((await signIn(h,auth,handle,1)).status,403);
   h.db.engine.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
-  assert.equal(await h.principal(member.cookie),null);
+  assert.equal(await h.binding(member.cookie),null);
   assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions').get().n,0);
   assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id));
 });
@@ -141,16 +156,23 @@ test('owner transitions, session expiry, logout and retention',async () => {
   const h = harness(() => { logouts++; }), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
   h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
   const first = await signIn(h,auth,handle,1);
-  assert.equal((await h.post('logout',{},first.cookie)).status,204);
-  assert.equal(await h.principal(first.cookie),null);
-  assert.equal((await h.post('logout',{},first.cookie)).status,204);
-  assert.equal((await h.post('logout',{})).status,204);
+  const unsigned = await h.post('logout',{},first.cookie);
+  assert.equal(unsigned.status,401);
+  assert.deepEqual(unsigned.headers.getSetCookie(),[]);
+  const proof = await (await h.challenge(first.cookie)).json();
+  assert.equal(proof.keyId,h.browser.keyId);
+  const signed = h.browser.headers(proof.nonce,'POST','/api/accounts/logout','{}');
+  assert.equal((await h.post('logout',{},first.cookie,revision,signed)).status,204);
+  assert.equal(await h.binding(first.cookie),null);
+  assert.equal((await h.post('logout',{},first.cookie,revision,signed)).status,401);
+  assert.equal((await h.post('logout',{})).status,401);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_used_proofs').get().n,0);
   assert.equal(logouts,1);
   const second = await signIn(h,auth,handle,2);
-  assert.equal(await authorizedSession(new Request(origin + '/dashboard',{headers:{cookie:second.cookie}}),h.env),true);
+  assert.ok(await h.binding(second.cookie));
   h.db.engine.exec('UPDATE account_sessions SET expires_at=0');
-  assert.equal(await h.principal(second.cookie),null);
-  assert.equal((await h.post('logout',{},second.cookie)).status,204);
+  assert.equal(await h.binding(second.cookie),null);
+  assert.equal((await h.post('logout',{},second.cookie)).status,401);
   assert.equal(logouts,1);
   const pending = await makeAccount(h,authenticator());
   h.db.engine.prepare('UPDATE account_requests SET expires_at=0 WHERE id=?').run(pending.id);
@@ -172,8 +194,8 @@ test('synchronized passkeys with a zero counter, session rotation, decision audi
   const second = await h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie + '; ' + first.cookie);
   assert.equal(second.status,200);
   assert.notEqual(first.cookie,second.cookie);
-  assert.equal(await h.principal(first.cookie),null);
-  assert.equal((await h.principal(second.cookie)).id,id);
+  assert.equal(await h.binding(first.cookie),null);
+  assert.equal((await h.binding(second.cookie)).id,id);
   h.db.engine.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
   assert.deepEqual(h.db.engine.prepare('SELECT decision FROM account_decisions WHERE request_id=? ORDER BY id').all(id).map(r=>r.decision),['active','revoked']);
   await pruneAccounts(h.db,Math.floor(Date.now()/1000) + 15*86400);
@@ -187,7 +209,7 @@ test('options handle two simultaneous tabs and cap abandoned cookies and cleanup
   const h = harness();
   const names = Array.from({length:32},() => '__Host-lab_pk_' + bytes(randomBytes(32)));
   const cookies = n => names.slice(0,n).map(k=>k + '=' + bytes(randomBytes(32))).join('; ');
-  const open = ct => h.post('login/options',{token:'lab_login.' + randomUUID()},cookies(ct));
+  const open = ct => h.post('login/options',{publicKey:h.browser.publicKey,token:'lab_login.' + randomUUID()},cookies(ct));
   const two = await open(1);
   assert.equal(two.status,200);
   assert.equal(two.headers.getSetCookie().length,1);
@@ -222,4 +244,37 @@ test('a concurrent sign-in that loses a counter race preserves the other active 
     {credential:auth.login(login.body,handle,11+i)},login.cookie)));
   assert.deepEqual(responses.map(r=>r.status).sort(),[200,403]);
   assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions WHERE account_id=?').get(id).n,10);
+});
+
+test('only the key submitted before the passkey ceremony can bind a session; older and malformed ceremonies fail closed',async () => {
+  const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  for (const publicKey of [null,'',h.browser.keyId,Buffer.alloc(65).toString('base64')]) {
+    assert.equal((await h.start('login',{publicKey})).status,400);
+  }
+  const old = await h.start('login');
+  h.db.engine.prepare('DELETE FROM account_login_keys WHERE challenge=?').run(old.body.challenge);
+  assert.equal((await h.post('login/verify',{credential:auth.login(old.body,handle)},old.cookie)).status,403);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions').get().n,0);
+  const start = await h.start('login'), other = browserKey();
+  const session = await h.post('login/verify',{publicKey:other.publicKey,credential:auth.login(start.body,handle)},start.cookie);
+  assert.equal(session.status,200);
+  const proof = await (await h.challenge(session.cookie)).json();
+  assert.deepEqual(Object.keys(proof).sort(),['keyId','nonce']);
+  assert.equal(proof.keyId,h.browser.keyId);
+  const route = '/api/accounts/logout';
+  assert.equal((await h.post('logout',{},session.cookie,revision,other.headers(proof.nonce,'POST',route,'{}'))).status,401);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_used_proofs').get().n,0);
+  assert.equal((await h.post('logout',{},session.cookie,revision,h.browser.headers(proof.nonce,'POST',route,'{}'))).status,204);
+});
+
+test('a different approved account signing in cannot revoke a session via its cookie',async () => {
+  const h = harness(), left = authenticator(), right = authenticator();
+  const a = await makeAccount(h,left), b = await makeAccount(h,right);
+  h.db.engine.prepare("UPDATE account_requests SET status='active'").run();
+  const first = await signIn(h,left,a.handle,0), challenge = await h.start('login');
+  const second = await h.post('login/verify',{credential:right.login(challenge.body,b.handle,0)},challenge.cookie + '; ' + first.cookie);
+  assert.equal(second.status,200);
+  assert.equal((await h.binding(first.cookie)).id,a.id);
+  assert.equal((await h.binding(second.cookie)).id,b.id);
 });

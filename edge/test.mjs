@@ -1,6 +1,6 @@
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash,generateKeyPairSync,sign as signFixture} from 'node:crypto';
+import {createHash,generateKeyPairSync,randomBytes,sign as signFixture} from 'node:crypto';
 import {mkdtempSync,readFileSync,writeFileSync,existsSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -245,8 +245,8 @@ test('rejected routing and anonymous exit actions leave the lab event log untouc
   delete e.TURNSTILE_SECRET_KEY;
   delete e.LAB_ADMISSION_LIMITER;
   const logout=await call(e,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-  assert.equal(logout.status,204);
-  assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
+  assert.equal(logout.status,401);
+  assert.equal(logout.headers.get('Set-Cookie'),null);
   assert.equal(count(),0);
 });
 
@@ -331,14 +331,43 @@ function reviewAuthenticator() {
   }};
 }
 
-function reviewPost(e,cookie,path,body,overrides={}) {
-  return call(e,'/api/review/decision'+path,{cookie,method:'POST',headers:{'Content-Type':'application/json'},
+function sessionProof(signer, nonce, path, {method='GET',body=''}={}) {
+  const bodyDigest=createHash('sha256').update(body).digest('hex');
+  const data=JSON.stringify(['lab-session-v1',nonce,method,host+path,bodyDigest]);
+  const signature=signFixture('sha256',Buffer.from(data),{key:signer,dsaEncoding:'ieee-p1363'});
+  return {'X-Lab-Nonce':nonce,'X-Lab-Signature':signature.toString('base64')};
+}
+
+async function sessionChallenge(e,account) {
+  const reply=await call(e,'/api/session/challenge',{cookie:account.cookie,method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'});
+  assert.equal(reply.status,200);
+  const challenge=await reply.json();
+  assert.equal(challenge.keyId,account.browser.keyId);
+  return challenge.nonce;
+}
+
+async function browserCall(e,account,path,options={}) {
+  const nonce=await sessionChallenge(e,account);
+  const headers={...options.headers,...sessionProof(account.browser.privateKey,nonce,path,options)};
+  return call(e,path,{cookie:account.cookie,...options,headers});
+}
+
+function reviewPost(e,account,path,body,overrides={}) {
+  return browserCall(e,account,'/api/review/decision'+path,{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body),...overrides});
+}
+
+function seedSession(e,account,principal=account.id) {
+  const db=e.LAB_EVENTS.engine;
+  db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(account.digest,principal);
+  db.prepare('INSERT INTO account_session_keys(session_digest,public_key,key_id,challenge_key) VALUES(?,?,?,?)')
+    .run(account.digest,account.browser.publicKey,account.browser.keyId,randomBytes(32).toString('base64url'));
 }
 
 async function preparedReview(e,owner,id,action,counter,flags) {
   const decision = {id,action};
-  const res = await reviewPost(e,owner.cookie,'/options',decision);
+  const res = await reviewPost(e,owner,'/options',decision);
   assert.equal(res.status,200);
   const options = await res.json();
   assert.equal(options.userVerification,'required');
@@ -356,20 +385,25 @@ function accountFixture(e,status,owner=false) {
     (id,label,user_handle,credential_id,public_key,counter,policy_revision,created_at,expires_at,status)
     VALUES (?,?,?,?,?,0,'test policy',?,?,?)`).run(id,'Synthetic tester',id,id,key?.publicKey || 'test',now,now+300,status);
   if (owner) sql.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(id);
-  if (status==='active') sql.prepare('INSERT INTO account_sessions VALUES(?,?,?,?)').run(digest,id,now,now+3600);
-  return {id,digest,key,cookie:'__Host-lab_account='+secret};
+  const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const point=publicKey.export({format:'jwk'});
+  const raw=Buffer.concat([Buffer.from([4]),Buffer.from(point.x,'base64url'),Buffer.from(point.y,'base64url')]);
+  const browser={privateKey,publicKey:raw.toString('base64'),keyId:createHash('sha256').update(raw).digest('hex')};
+  const account={id,digest,key,browser,cookie:'__Host-lab_account='+secret};
+  if (status==='active') seedSession(e,account);
+  return account;
 }
 
 test('owner summary separates sign-in failures, actual sign-ins, provider outages and successful decisions',async()=>{
   const e=env(), path='/api/review/security-summary';
   await call(e,'/login');
   const owner=accountFixture(e,'active',true), member=accountFixture(e,'active'), pending=accountFixture(e,'pending');
-  const own={cookie:owner.cookie}, json={'Content-Type':'application/json'};
+  const json={'Content-Type':'application/json'};
   assert.equal((await call(e,path)).status,401);
-  assert.equal((await call(e,path,{cookie:member.cookie})).status,403);
+  assert.equal((await browserCall(e,member,path)).status,403);
   assert.equal((await call(e,path,{otherHost:'https://test.pages.dev'})).status,403);
-  assert.equal((await call(e,path+'?include=rows',own)).status,400);
-  const initial=await (await call(e,path,own)).json();
+  assert.equal((await browserCall(e,owner,path+'?include=rows')).status,400);
+  const initial=await (await browserCall(e,owner,path)).json();
   assert.equal(initial.cleanupStatus,'unknown');
   assert.equal(initial.lastCleanup,null);
 
@@ -384,10 +418,10 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
     old.run('/api/accounts/login/options','192.0.2.13');
   }
   const unavailable=async()=>Response.json({success:false,'error-codes':['internal-error']});
-  assert.equal((await login('options',{token:'fixture-token'},{fetcher:unavailable})).status,503);
+  assert.equal((await login('options',{token:'fixture-token',publicKey:owner.browser.publicKey},{fetcher:unavailable})).status,503);
   assert.equal(select(e,"SELECT count(*) n FROM security_samples WHERE event='provider_unavailable'")[0].n,1);
   const provider=async()=>Response.json({success:true,hostname:new URL(host).hostname,action:'lab_login'});
-  const start=await login('options',{token:'second-fixture'},{fetcher:provider});
+  const start=await login('options',{token:'second-fixture',publicKey:owner.browser.publicKey},{fetcher:provider});
   assert.equal(start.status,200);
   assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='signed_in'")[0].n,0);
   const {challenge}=await start.json(), assertion=owner.key.sign(challenge,owner.id,1);
@@ -396,13 +430,13 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   assert.equal(signed.status,200);
   assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='signed_in'")[0].n,1);
   assert.equal(select(e,"SELECT count(*) n FROM access_events WHERE event='login_denied'")[0].n,5);
-  await call(e,'/review',{...own,method:'HEAD'});
-  await call(e,'/api/review/requests',{...own,method:'HEAD'});
-  await call(e,'/api/review/requests',own);
-  assert.equal((await reviewPost(e,owner.cookie,'',{id:pending.id,action:'approve'})).status,400);
+  await browserCall(e,owner,'/review',{method:'HEAD'});
+  await browserCall(e,owner,'/api/review/requests',{method:'HEAD'});
+  await browserCall(e,owner,'/api/review/requests');
+  assert.equal((await reviewPost(e,owner,'',{id:pending.id,action:'approve'})).status,400);
   const proof=await preparedReview(e,owner,pending.id,'approve',2);
-  assert.equal((await reviewPost(e,owner.cookie,'',proof)).status,200);
-  const result=await call(e,path,own), summary=await result.json();
+  assert.equal((await reviewPost(e,owner,'',proof)).status,200);
+  const result=await browserCall(e,owner,path), summary=await result.json();
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   assert.equal(summary.repeatedSignInSources,2);
   assert.equal(summary.queueReads,1);
@@ -429,7 +463,7 @@ test('observations are bounded by route and minute, expire, and grant no access 
   e.LAB_EVENTS.engine.exec("INSERT INTO security_samples VALUES(0,'rate_limited','review')");
   await prune.scheduled(null,e);
   assert.equal(select(e,'SELECT count(*) n FROM security_samples WHERE at=0')[0].n,0);
-  const summary=async()=> (await call(e,'/api/review/security-summary',{cookie:owner.cookie})).json();
+  const summary=async()=> (await browserCall(e,owner,'/api/review/security-summary')).json();
   assert.equal((await summary()).cleanupStatus,'current');
   assert.equal((await summary()).rateLimitSamples,1);
   e.LAB_EVENTS.engine.exec('UPDATE retention_health SET last_success=unixepoch()-7201');
@@ -441,7 +475,7 @@ test('observations are bounded by route and minute, expire, and grant no access 
   assert.ok(select(e,'SELECT unixepoch()-last_success gap FROM retention_health')[0].gap>=7201);
   assert.equal((await call(e,'/api/accounts/login/options',{method:'POST'})).status,429);
   e.LAB_EVENTS.engine.exec('DROP TABLE access_events');
-  const out=await call(e,'/api/accounts/logout',{method:'POST',cookie:owner.cookie,headers:{'Content-Type':'application/json'},body:'{}'});
+  const out=await browserCall(e,owner,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(out.status,204); assert.match(out.headers.get('Set-Cookie'),/Max-Age=0/);
   assert.equal((await call(e,'/dashboard',{cookie:owner.cookie})).status,303);
 });
@@ -508,7 +542,7 @@ test('protected pages, aliases and owner APIs never render private data before a
   assert.equal((await call(e,'/api/review/decision')).status,405);
   assert.equal((await call(e,'/api/review/requests',{otherHost:'https://demo.pages.dev'})).status,403);
   const user=accountFixture(e,'active');
-  const page=await call(e,'/dashboard',{cookie:user.cookie});
+  const page=await browserCall(e,user,'/dashboard');
   assert.equal(page.status,200); assert.match(page.headers.get('Cache-Control'),/no-store/);
   const dashboardHtml = await page.text();
   assert.doesNotMatch(dashboardHtml,/href="\/(?:review|login|signup)"|data-research-view|id="review-list"/);
@@ -517,28 +551,107 @@ test('protected pages, aliases and owner APIs never render private data before a
   const loginHtml = await (await call(e,'/login')).text();
   assert.match(loginHtml,/href="\/signup"/);
   assert.doesNotMatch(loginHtml,/private\.[a-f0-9]{16}\.js/);
-  assert.equal((await call(e,'/api/review/requests',{cookie:user.cookie})).status,403);
-  assert.equal((await call(e,'/review',{cookie:user.cookie})).status,403);
+  assert.equal((await browserCall(e,user,'/api/review/requests')).status,403);
+  assert.equal((await browserCall(e,user,'/review')).status,403);
   assert.equal((await call(e,'/dashboard',{cookie:user.cookie+'; '+user.cookie})).status,303);
   const pending=accountFixture(e,'pending');
   e.LAB_EVENTS.engine.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+60)').run(pending.digest,pending.id);
   assert.equal((await call(e,'/dashboard',{cookie:pending.cookie})).status,303);
 });
 
+test('private reads require the key bound at sign-in and a distinct proof for each request', async () => {
+  const e=env();
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), other=accountFixture(e,'active');
+  const applicant=accountFixture(e,'pending');
+  for (const path of ['/dashboard','/review']) {
+    const shell=await call(e,path,{cookie:owner.cookie});
+    assert.equal(shell.status,200);
+    assert.equal(shell.headers.get('X-Lab-View'),null);
+    assert.match(shell.headers.get('Cache-Control'),/no-store/);
+    assert.doesNotMatch(await shell.text(),/Review access requests|Pending requests|id="account-logout"|id="review-list"/i);
+    const unsignedHead=await call(e,path,{cookie:owner.cookie,method:'HEAD'});
+    assert.equal(unsignedHead.status,401);
+    assert.equal(unsignedHead.headers.get('X-Lab-View'),null);
+    assert.equal((await browserCall(e,owner,path,{method:'HEAD'})).headers.get('X-Lab-View'),'verified');
+  }
+  const queue='/api/review/requests';
+  for (const path of [queue,'/api/review/security-summary']) {
+    for (const method of ['GET','HEAD']) {
+      const result=await call(e,path,{cookie:owner.cookie,method});
+      assert.ok([401,403].includes(result.status));
+      assert.ok(!(await result.text()).includes(applicant.id));
+    }
+  }
+  const target=queue+'?status=pending', nonce=await sessionChallenge(e,owner);
+  const headers=sessionProof(owner.browser.privateKey,nonce,target);
+  const wrongKey=sessionProof(other.browser.privateKey,nonce,target);
+  const raw=(path,options={})=>call(e,path,{cookie:owner.cookie,headers,...options});
+  for (const result of [
+    await raw(target,{headers:wrongKey}), await raw(queue), await raw(target,{method:'HEAD'}),
+    await raw(target,{cookie:other.cookie})
+  ]) assert.ok([401,403].includes(result.status));
+  const simultaneous=await Promise.all([raw(target),raw(target)]);
+  assert.equal(simultaneous.filter(r=>r.ok).length,1);
+  const winner=simultaneous.find(r=>r.ok);
+  assert.ok((await winner.json()).items.some(item=>item.id===applicant.id));
+  assert.ok([401,403].includes((await raw(target)).status));
+  const logout='/api/accounts/logout', post={method:'POST',body:'{}'};
+  const logoutProof=sessionProof(owner.browser.privateKey,await sessionChallenge(e,owner),logout,post);
+  const tampered=await call(e,logout,{cookie:owner.cookie,...post,body:'{ }',
+    headers:{'Content-Type':'application/json',...logoutProof}});
+  assert.ok([401,403].includes(tampered.status));
+  assert.equal(tampered.headers.get('Set-Cookie'),null);
+  assert.equal((await browserCall(e,owner,'/dashboard')).headers.get('X-Lab-View'),'verified');
+  // A session issued by an older release has no associated browser public key.
+  e.LAB_EVENTS.engine.prepare('DELETE FROM account_session_keys WHERE session_digest=?').run(owner.digest);
+  assert.equal((await call(e,'/dashboard',{cookie:owner.cookie})).headers.get('Location'),'/login');
+  assert.equal((await call(e,'/api/session/challenge',{cookie:owner.cookie,method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
+  assert.equal((await call(e,queue,{cookie:owner.cookie})).status,401);
+});
+
+test('bound sessions have an absolute deadline independent of the admission provider',async()=>{
+  const e=env();
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true);
+  delete e.LAB_ADMISSION_LIMITER;
+  delete e.TURNSTILE_SECRET_KEY;
+  const before=select(e,'SELECT expires_at FROM account_sessions WHERE digest=?',owner.digest)[0];
+  const queue='/api/review/requests';
+  const options={method:'GET'};
+  assert.equal((await browserCall(e,owner,queue,options)).status,200);
+  assert.deepEqual(select(e,'SELECT expires_at FROM account_sessions WHERE digest=?',owner.digest)[0],before);
+  const nonce=await sessionChallenge(e,owner);
+  const headers=sessionProof(owner.browser.privateKey,nonce,queue,options);
+  // Advance only D1's clock. This exercises expiry again in the atomic consumption statement.
+  const later=Math.floor(Date.now()/1000)+61;
+  e.LAB_EVENTS.engine.function('unixepoch',()=>later);
+  const denied=await call(e,queue,{cookie:owner.cookie,headers});
+  assert.equal(denied.status,401);
+  assert.doesNotMatch(await denied.text(),/items/);
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT count(*) n FROM account_session_keys')[0].n,1);
+  e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET expires_at=0').run();
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT count(*) n FROM account_session_keys')[0].n,0);
+  assert.equal(select(e,'SELECT count(*) n FROM account_used_proofs')[0].n,0);
+});
+
 test('only a recently authenticated owner may approve, deny or revoke; audit and session changes are atomic', async () => {
   const e=env(); await call(e,'/signup');
   const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending'), denied=accountFixture(e,'pending');
   const opts={cookie:owner.cookie};
-  assert.match(await (await call(e,'/dashboard',opts)).text(),/href="\/review"/);
-  const review = await call(e,'/review',opts);
+  assert.match(await (await browserCall(e,owner,'/dashboard')).text(),/href="\/review"/);
+  const review = await browserCall(e,owner,'/review');
   assert.equal(review.status,200);
   const reviewHtml = await review.text();
   assert.doesNotMatch(reviewHtml,/href="\/(?:login|signup)"/);
   assert.match(reviewHtml,/private\.[a-f0-9]{16}\.js/);
-  const list=await (await call(e,'/api/review/requests',opts)).json();
+  const list=await (await browserCall(e,owner,'/api/review/requests')).json();
   assert.equal(list.items.length,2);
   assert.deepEqual(Object.keys(list.items[0]).sort(),['created_at','id','label','status']);
-  const decide=(body,overrides={}) => reviewPost(e,owner.cookie,'',body,overrides);
+  const decide=(body,overrides={}) => reviewPost(e,owner,'',body,overrides);
   const plain = {id:applicant.id,action:'approve'};
   assert.equal((await decide(plain,{origin:'https://other.example'})).status,403);
   assert.equal((await decide({id:owner.id,action:'revoke'})).status,400);
@@ -550,11 +663,11 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   assert.deepEqual(pair.map(x=>x.status).sort(),[200,409]);
   assert.equal((await decide(approval)).status,409);
   assert.equal((await decide(await preparedReview(e,owner,denied.id,'deny',2))).status,200);
-  assert.equal((await reviewPost(e,owner.cookie,'/options',{id:denied.id,action:'approve'})).status,409);
-  e.LAB_EVENTS.engine.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+60)').run(applicant.digest,applicant.id);
-  assert.equal((await call(e,'/dashboard',{cookie:applicant.cookie})).status,200);
+  assert.equal((await reviewPost(e,owner,'/options',{id:denied.id,action:'approve'})).status,409);
+  seedSession(e,applicant);
+  assert.equal((await browserCall(e,applicant,'/dashboard')).status,200);
   const revoke = await preparedReview(e,owner,applicant.id,'revoke',3);
-  assert.equal((await decide(revoke,{cookie:applicant.cookie})).status,403);
+  assert.equal((await reviewPost(e,applicant,'',revoke)).status,403);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch()-601 WHERE digest=?').run(owner.digest);
   assert.equal((await decide(revoke)).status,401);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch() WHERE digest=?').run(owner.digest);
@@ -562,7 +675,7 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   assert.equal((await call(e,'/dashboard',{cookie:applicant.cookie})).status,303);
   assert.deepEqual(select(e,'SELECT actor,decision FROM account_review_log ORDER BY rowid').map(row=>[row.actor,row.decision]),
     [[owner.id,'approve'],[owner.id,'deny'],[owner.id,'revoke']]);
-  const logout=await call(e,'/api/accounts/logout',{...opts,method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const logout=await browserCall(e,owner,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(logout.status,204); assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
   assert.equal((await call(e,'/api/review/requests',opts)).status,401);
 });
@@ -574,18 +687,18 @@ test('assigning and transferring the owner role requires a fresh sign-in',async 
   const original=accountFixture(e,'active'), replacement=accountFixture(e,'active'), pending=accountFixture(e,'pending');
   db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(original.id);
   assert.equal((await call(e,'/review',{cookie:original.cookie})).status,303);
-  db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(original.digest,original.id);
-  assert.equal((await call(e,'/review',{cookie:original.cookie})).status,200);
+  seedSession(e,original);
+  assert.equal((await browserCall(e,original,'/review')).status,200);
   const transfer=db.prepare('UPDATE account_owner SET account_id=? WHERE singleton=1');
   assert.throws(() => transfer.run(pending.id),/active account/);
-  assert.equal((await call(e,'/review',{cookie:original.cookie})).status,200);
+  assert.equal((await browserCall(e,original,'/review')).status,200);
   transfer.run(replacement.id);
   for (const previous of [original,replacement]) {
     assert.equal((await call(e,'/dashboard',{cookie:previous.cookie})).status,303);
     assert.equal((await call(e,'/api/review/requests',{cookie:previous.cookie})).status,401);
   }
-  db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(replacement.digest,replacement.id);
-  assert.equal((await call(e,'/review',{cookie:replacement.cookie})).status,200);
+  seedSession(e,replacement);
+  assert.equal((await browserCall(e,replacement,'/review')).status,200);
 });
 
 test('owner freshness is checked at transaction time as the database clock crosses the deadline',async () => {
@@ -596,12 +709,12 @@ test('owner freshness is checked at transaction time as the database clock cross
   let clock=Math.floor(Date.now()/1000);
   db.engine.function('unixepoch',() => clock);
   const proof=await preparedReview(e,owner,applicant.id,'approve',1);
-  const commit=db.batch.bind(db);
-  db.batch=items => {
-    clock+=601;
-    return commit(items);
+  const prepare=db.prepare.bind(db);
+  db.prepare=sql => {
+    if (sql.startsWith('INSERT INTO account_review_log(')) clock+=601;
+    return prepare(sql);
   };
-  const res=await call(e,'/api/review/decision',{cookie:owner.cookie,method:'POST',
+  const res=await browserCall(e,owner,'/api/review/decision',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify(proof)});
   assert.equal(res.status,401);
   assert.equal((await res.json()).reauthenticate,true);
@@ -614,13 +727,13 @@ test('owner confirmation requires user verification, a live challenge and the is
   await call(e,'/login');
   const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending');
   const invalid=await preparedReview(e,owner,applicant.id,'approve',1,1);
-  assert.equal((await reviewPost(e,owner.cookie,'',invalid)).status,400);
+  assert.equal((await reviewPost(e,owner,'',invalid)).status,400);
   const proof=await preparedReview(e,owner,applicant.id,'approve',1);
   const other=accountFixture(e,'pending');
-  e.LAB_EVENTS.engine.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+60)').run(other.digest,owner.id);
-  assert.equal((await reviewPost(e,other.cookie,'',proof)).status,409);
+  seedSession(e,other,owner.id);
+  assert.equal((await reviewPost(e,other,'',proof)).status,409);
   e.LAB_EVENTS.engine.prepare('UPDATE account_review_challenges SET expires_at=unixepoch()-1').run();
-  assert.equal((await reviewPost(e,owner.cookie,'',proof)).status,409);
+  assert.equal((await reviewPost(e,owner,'',proof)).status,409);
   // Unusable proofs may remain stored until a new issuance or parent session cleanup.
   assert.ok(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n > 0);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET expires_at=unixepoch()-1 WHERE digest=?').run(owner.digest);

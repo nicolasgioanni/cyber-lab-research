@@ -1,4 +1,4 @@
-(() => {
+window.addEventListener('lab-private-ready', () => {
   'use strict';
   const list = document.getElementById('review-list');
   const message = document.getElementById('review-status');
@@ -11,6 +11,7 @@
   const apply = document.getElementById('review-apply');
   let pendingDecision;
   let saving = false;
+  let suspended = false;
   let epoch = 0;
   let listRead;
   let status = 'pending', cursor = null;
@@ -22,11 +23,12 @@
     return el;
   }
   async function api(url,options) {
-    const response = await fetch(url,{credentials:'same-origin',mode:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(15000),...options});
+    const response = await window.labBrowserSession.fetch(url,{signal:AbortSignal.timeout(15000),...options});
     if (response.status === 401 || response.status === 403) {
       window.dispatchEvent(new Event('lab-session-ended'));
       throw Error('Sign in again to continue.');
     }
+    if (response.status === 429 || response.status >= 500) throw Error('The service is busy or unavailable. Try again shortly.');
     const data = await response.json();
     if (!response.ok) throw Error(data.error || 'The request was unsuccessful.');
     return data;
@@ -114,7 +116,7 @@
   }
   let requestNumber = 0;
   async function load(more) {
-    if (document.hidden) return;
+    if (suspended || document.hidden) return;
     const sequence = ++requestNumber;
     listRead?.abort();
     listRead = new AbortController();
@@ -166,7 +168,7 @@
   }
   async function loadSummary() {
     clearSummary();
-    if (!security.open || document.hidden) return;
+    if (suspended || !security.open || document.hidden) return;
     const current = new AbortController();
     summaryRead = current;
     refresh.disabled = true;
@@ -218,6 +220,7 @@
   });
   window.addEventListener('pagehide', forgetQueue);
   window.addEventListener('pageshow', event => { if (event.persisted) { load(false); loadSummary(); } });
+  window.addEventListener('lab-private-suspended', () => { suspended = true; forgetQueue(); });
   window.addEventListener('lab-session-ended', forgetQueue);
   load(false);
-})();
+}, {once:true});

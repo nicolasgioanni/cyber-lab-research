@@ -16,7 +16,7 @@ SITE = ROOT / "site"
 # Only files in this list may be served before admission. Dependency order matters:
 # styles reference the fingerprinted font, then HTML references the final styles.
 ASSETS = ("OFL.txt", "portfolio-LICENSE.txt", "lab-mark.png", "space-grotesk-latin.woff2",
-          "theme.js", "admission.js", "accounts.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
+          "theme.js", "admission.js", "accounts.js", "session.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
 CSS_URL = re.compile(r"""url\(\s*(["']?)([^)'"]+)\1\s*\)""")
 HTML_ASSET = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])((?:\./|/)?assets/[^"']+)\2""")
 RELEASE_HASH = re.compile(r"\.[0-9a-f]{16}(?=\.[^.]+$)")
@@ -80,7 +80,7 @@ def package(output):
     documents = {route: render_document(SITE / name, asset_urls)
                  for route, name in [("/", "index.html"), ("/entry", "entry.html"), ("/exit", "exit.html")]}
     documents.update({route: render_document(SITE / (route[1:] + ".html"), asset_urls)
-                      for route in (*POLICY_TITLES, "/login", "/signup", "/dashboard", "/review")})
+                      for route in (*POLICY_TITLES, "/login", "/signup", "/dashboard", "/review", "/private-shell")})
     for route in ("/entry", "/login", "/signup"):
         if documents[route].count("__TURNSTILE_SITEKEY__") != 1:
             raise ValueError(f"{route} must have exactly one widget site key placeholder")

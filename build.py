@@ -103,11 +103,14 @@ def remediation_study():
 def render_page(content, destination, title, description, values, kind):
     shell = (ROOT / 'shell.html').read_text()
     is_entry = kind == 'entry'
-    scripts = {'entry': ['admission'], 'signup': ['accounts'], 'login': ['accounts'],
-               'dashboard': ['private'], 'review': ['private', 'review']}
-    private = kind in ('dashboard', 'review')
+    scripts = {'entry': ['admission'], 'signup': ['accounts'], 'login': ['session', 'accounts'],
+               'dashboard': ['session', 'private'], 'review': ['session', 'private', 'review'],
+               'private-shell': ['session', 'private', 'review']}
+    private = kind in ('dashboard', 'review', 'private-shell')
     routes = [('/', 'Home')] + ([('/dashboard', 'Dashboard')] if private else
                                 [('/login', 'Sign in'), ('/signup', 'Request access')])
+    if kind == 'private-shell':
+        routes = [('/', 'Home')]
     desktop_routes = '\n'.join(
         f'        <a href="{path}" class="main-navigation__link hover-base-1 hover-base-1--route" '
         f'data-navigation-link="true"><span>{label}</span></a>' for path, label in routes)
@@ -172,6 +175,10 @@ def render():
     for template, title in [('dashboard', 'Dashboard'), ('review', 'Access requests')]:
         render_page((ROOT / (template + '-template.html')).read_text(), template + '.html', title,
                     'Owner review of account requests.' if template == 'review' else 'Private lab workspace.', {}, template)
+    render_page('<div class="page-container"><section class="glass-surface glass-surface--strong workspace-panel">'
+                '<p role="status">Checking this browser’s session…</p>'
+                '<noscript><p>Enable JavaScript to verify this browser.</p></noscript></section></div>',
+                'private-shell.html', 'Session check', 'Verify this browser’s signed-in session.', {}, 'private-shell')
     # A policy opened from the modal keeps the pending browser check in its original tab.
     def modal_links(copy):
         return copy.replace('<a ', '<a target="_blank" rel="noopener noreferrer" ')

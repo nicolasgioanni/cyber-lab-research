@@ -57,3 +57,23 @@ BEGIN
   UPDATE account_requests SET decided_at = unixepoch() WHERE id = NEW.id;
   DELETE FROM account_sessions WHERE account_id = NEW.id AND NEW.status = 'revoked';
 END;
+
+-- Companion records leave earlier sessions and in-flight login ceremonies unbound.
+-- They must complete a new passkey sign-in before using a private route.
+CREATE TABLE IF NOT EXISTS account_login_keys (
+  challenge TEXT PRIMARY KEY REFERENCES account_challenges(challenge) ON DELETE CASCADE,
+  public_key TEXT NOT NULL,
+  key_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_session_keys (
+  session_digest TEXT PRIMARY KEY REFERENCES account_sessions(digest) ON DELETE CASCADE,
+  public_key TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  challenge_key TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_used_proofs (
+  session_digest TEXT NOT NULL REFERENCES account_sessions(digest) ON DELETE CASCADE,
+  nonce TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (session_digest,nonce)
+) WITHOUT ROWID;
