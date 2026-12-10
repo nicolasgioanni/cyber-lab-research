@@ -1,15 +1,12 @@
 (() => {
   'use strict';
   const byId = id => document.getElementById(id);
+  const lifetime = new AbortController();
   const post = (path, data) => fetch(path, {
     method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
     redirect: 'error', referrerPolicy: 'same-origin', headers: {'Content-Type': 'application/json'},
-    signal: AbortSignal.timeout(20000), body: JSON.stringify(data)
+    signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(20000)]), body: JSON.stringify(data)
   });
-
-  // A history restoration must obtain a fresh account page and server session decision.
-  window.addEventListener('pagehide', event => { if (event.persisted) document.body.hidden = true; });
-  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 
   const form = byId('account-form');
   if (!form) return;
@@ -27,6 +24,24 @@
   let phase = 'checking';
   let timer;
 
+  const agreement = byId('request-terms');
+  if (agreement) agreement.checked = false;
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) location.reload();
+    else if (agreement) agreement.checked = false;
+  });
+  window.addEventListener('pagehide', () => {
+    phase = 'leaving';
+    document.body.hidden = true;
+    lifetime.abort();
+    clearWidget();
+    options = undefined;
+    if (register) {
+      form.reset();
+      byId('request-id').value = '';
+    }
+  });
+
   function clearWidget() {
     clearTimeout(timer);
     if (widget !== undefined) window.turnstile?.remove(widget);
@@ -35,7 +50,7 @@
   }
 
   function fail(message) {
-    if (phase === 'failed' || phase === 'complete') return;
+    if (phase === 'failed' || phase === 'complete' || phase === 'leaving') return;
     phase = 'failed';
     clearWidget();
     options = undefined;
@@ -80,7 +95,7 @@
     primary.disabled = true;
     primary.textContent = 'Continue';
     retry.hidden = true;
-    status.textContent = 'Checking your browser…';
+    status.textContent = 'Cloudflare is checking your browser…';
     widgetHost.hidden = false;
     timer = setTimeout(() => fail('The browser check timed out. Try again.'), 60000);
     if (window.turnstile) { showWidget(); return; }
@@ -129,6 +144,7 @@
     if (result.status === 409) {
       const details = await result.json().catch(() => ({}));
       if (details.error === 'Review the current terms and try again.') {
+        if (agreement) agreement.checked = false;
         location.reload();
         throw new Error('The terms changed. Review the updated terms before requesting access.');
       }
@@ -140,6 +156,7 @@
 
   async function prepare() {
     if (register) {
+      if (!agreement.reportValidity()) return;
       const label = byId('request-label');
       if (!/^[\p{L}\p{N}][\p{L}\p{N} ._'’\-]{1,63}$/u.test(label.value.trim())) {
         label.setCustomValidity('Start with a letter or number. Use 2–64 letters, numbers, spaces, periods, underscores, apostrophes or hyphens.');
@@ -161,6 +178,7 @@
     const result = await post('/api/accounts/' + action + '/options', payload);
     await checkResponse(result);
     const raw = await result.json();
+    if (phase !== 'requesting') return;
     options = register ? PublicKeyCredential.parseCreationOptionsFromJSON(raw) :
       PublicKeyCredential.parseRequestOptionsFromJSON(raw);
     phase = 'prepared';
@@ -175,13 +193,15 @@
     primary.disabled = true;
     status.textContent = 'Waiting for your passkey…';
     // Open the browser ceremony directly from this second click, including in Safari.
-    const credential = await (register ? navigator.credentials.create({publicKey: options}) :
-      navigator.credentials.get({publicKey: options}));
+    const ceremony = {publicKey: options, signal: lifetime.signal};
+    const credential = await (register ? navigator.credentials.create(ceremony) : navigator.credentials.get(ceremony));
+    if (phase !== 'verifying') return;
     options = undefined;
     if (!credential) throw new DOMException('Passkey unavailable', 'NotAllowedError');
     const result = await post('/api/accounts/' + action + '/verify', {credential: credential.toJSON()});
     await checkResponse(result);
     const outcome = await result.json();
+    if (phase !== 'verifying') return;
     if (register && outcome.status === 'pending' && typeof outcome.requestId === 'string' && outcome.requestId.length) {
       phase = 'complete';
       showRequest(outcome.requestId);

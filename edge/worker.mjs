@@ -16,6 +16,7 @@ const ACCOUNT_POSTS = new Set(['/api/accounts/register/options', '/api/accounts/
 const ACCOUNT_PAGES = new Set(['/login', '/signup', '/dashboard', '/review']);
 const REVIEW_LIST = '/api/review/requests';
 const REVIEW_DECISION = '/api/review/decision';
+const REVIEW_OPTIONS = REVIEW_DECISION + '/options';
 const COOKIE_PREFIX = '__Host-lab_visit_';
 const WEEK = 7 * 86400;
 const HOUR = 3600;
@@ -113,6 +114,7 @@ function maintenance(db, now) {
     db.prepare('DELETE FROM admission_grants WHERE expires<=?').bind(now),
     db.prepare('DELETE FROM admission_grants WHERE id <= (SELECT max(id)-25000 FROM admission_grants)'),
     db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now - 90*86400),
+    db.prepare('DELETE FROM account_review_challenges WHERE expires_at<=?').bind(now),
   ];
 }
 async function record(db, request, event, path, now) {
@@ -190,8 +192,8 @@ async function accept(db, request, now) {
   if (!secret) return null;
   const cookieHash = await digest(text.encode(secret));
   const row = await db.prepare(`SELECT p.public_key FROM admission_proofs p JOIN admission_grants g ON p.grant_digest=g.digest
-    WHERE g.digest=? AND g.stage='notice' AND g.expires>? AND p.key_id=? AND p.nonce=?`)
-    .bind(cookieHash, now, keyId, pendingNonce).first();
+    WHERE g.digest=? AND g.stage='notice' AND g.expires>unixepoch() AND p.key_id=? AND p.nonce=?`)
+    .bind(cookieHash, keyId, pendingNonce).first();
   if (!row) return null;
   const publicKey = await crypto.subtle.importKey('raw', fromBase64(row.public_key), algorithm, false, ['verify']);
   const signed = '"@method": POST\n"@target-uri": ' + request.url +
@@ -202,7 +204,7 @@ async function accept(db, request, now) {
   const receipt = random();
   const results = await db.batch([
     db.prepare(`UPDATE admission_proofs SET nonce=? WHERE grant_digest=? AND nonce=? AND EXISTS
-      (SELECT 1 FROM admission_grants WHERE digest=? AND stage='notice' AND expires>?)`).bind(receipt,cookieHash,pendingNonce,cookieHash,now),
+      (SELECT 1 FROM admission_grants WHERE digest=? AND stage='notice' AND expires>unixepoch())`).bind(receipt,cookieHash,pendingNonce,cookieHash),
     db.prepare(`UPDATE admission_grants SET stage='accepted', expires=? WHERE digest=? AND EXISTS
       (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND nonce=?)`).bind(now + HOUR,cookieHash,cookieHash,receipt),
     db.prepare('INSERT INTO access_events(at,event,path,ip,country,user_agent,policy_revision) SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND nonce=?)')
@@ -215,14 +217,15 @@ async function accept(db, request, now) {
 async function decline(db, request, now) {
   const keyId = request.headers.get('X-Lab-Visit') || '';
   const secret = /^[a-f0-9]{64}$/.test(keyId) && cookieValue(request, keyId);
-  const statements = [];
-  if (secret) {
-    const cookieHash = await digest(text.encode(secret));
-    statements.push(db.prepare('DELETE FROM admission_grants WHERE digest=? AND stage=\'notice\' AND EXISTS (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND key_id=?)')
-      .bind(cookieHash,cookieHash,keyId));
-  }
-  await db.batch([...statements, eventStatement(db,request,'declined',DECLINE,now), ...maintenance(db,now)]);
-  return response(null, 204, secret ? {'Set-Cookie':cookie(keyId,'')} : {});
+  if (!secret) return response(null, 204);
+  const cookieHash = await digest(text.encode(secret));
+  const pending = "SELECT 1 FROM admission_grants g JOIN admission_proofs p ON p.grant_digest=g.digest WHERE g.digest=? AND p.key_id=? AND g.stage='notice'";
+  await db.batch([
+    db.prepare(eventInsert + 'SELECT ?,?,?,?,?,? WHERE EXISTS (' + pending + ')')
+      .bind(...eventFields(request,'declined',DECLINE,now),cookieHash,keyId),
+    db.prepare('DELETE FROM admission_grants WHERE digest=? AND EXISTS (' + pending + ')').bind(cookieHash,cookieHash,keyId)
+  ]);
+  return response(null, 204, {'Set-Cookie':cookie(keyId,'')});
 }
 // Each route group has its own lab-only budget. Only Cloudflare's edge-supplied address
 // identifies the client; the private limiter receives a digest and no request data.
@@ -253,8 +256,16 @@ async function serve(request, env, fetcher) {
     return read ? redirect(ORIGIN + destination) : response('Forbidden',403);
   }
   const accountPost = ACCOUNT_POSTS.has(path);
-  const reviewPost = path === REVIEW_DECISION;
+  const reviewPost = path === REVIEW_DECISION || path === REVIEW_OPTIONS;
   const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost;
+  const logout = path === '/api/accounts/logout';
+  if (path.startsWith('/api/') && !accountPost && !reviewPost && path !== REVIEW_LIST)
+    return response('Not found',404);
+  if (postOnly ? method !== 'POST' : !read)
+    return response('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
+  if (method === 'POST' && (url.search || request.headers.get('Origin') !== ORIGIN ||
+      (request.headers.has('Sec-Fetch-Site') && request.headers.get('Sec-Fetch-Site') !== 'same-origin')))
+    return response('Forbidden',403);
   if (method === 'POST' && (path === VERIFY || path === ACCEPT || (accountPost && path !== '/api/accounts/logout') || reviewPost)) {
     const limited = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER, reviewPost ? 'review:' : accountPost ? 'accounts:' : '');
     if (limited) return limited;
@@ -272,12 +283,12 @@ async function serve(request, env, fetcher) {
       return new Response(result.body, {status:result.status, headers});
     }
     if (path === '/exit' || PUBLIC_POLICIES.has(path)) return documentResponse(DOCUMENTS[path], method);
+    if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
+    if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && path !== REVIEW_LIST) return redirect(gateFor(path));
   }
-  if (path.startsWith('/api/') && !accountPost && !reviewPost && path !== REVIEW_LIST)
-    return response('Not found',404);
   const db = env.LAB_EVENTS;
-  if (!db || env.BOT_CONTROL !== 'turnstile' ||
-      !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY)
+  if (!db || (!logout && (env.BOT_CONTROL !== 'turnstile' ||
+      !/^[A-Za-z0-9_-]{8,120}$/.test(env.TURNSTILE_SITE_KEY || '') || !env.TURNSTILE_SECRET_KEY)))
     return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'});
   await prepareDatabase(db);
   const now = Math.floor(Date.now()/1000);
@@ -285,16 +296,12 @@ async function serve(request, env, fetcher) {
     await record(db,request,'request_denied',POST_PATHS.includes(path) ? path : '/unknown',now);
     return response(message,status,headers);
   };
-  if (postOnly ? method !== 'POST' : !read)
-    return deny('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
-  if (method === 'POST' && (url.search || request.headers.get('Origin') !== ORIGIN ||
-      (request.headers.has('Sec-Fetch-Site') && request.headers.get('Sec-Fetch-Site') !== 'same-origin')))
-    return deny('Forbidden',403);
   if (accountPost) {
-    const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION);
+    const onLogout = () => record(db,request,'account_completed',path,now);
+    const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION,onLogout);
     // Keep credential data out of the security log. A telemetry outage must not hide a completed sign-up.
     const event = result.ok ? 'account_completed' : 'account_denied';
-    await record(db,request,event,path,now).catch(() => console.error('Account event could not be recorded.'));
+    if (!logout) await record(db,request,event,path,now).catch(() => console.error('Account event could not be recorded.'));
     // Preserve each individual cookie returned by the ceremony and add the site headers.
     const secured = response(result.body, result.status);
     for (const [key,value] of result.headers) {
@@ -307,7 +314,7 @@ async function serve(request, env, fetcher) {
     return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method);
   }
   if (path === '/dashboard' || path === '/review' || path === REVIEW_LIST || reviewPost) {
-    return privateRoute(request,env,path,now);
+    return privateRoute(request,env,path);
   }
   if (path === VERIFY) {
     const input = await verificationInput(request);
@@ -320,14 +327,18 @@ async function serve(request, env, fetcher) {
   if (path === ACCEPT) return await accept(db,request,now) || deny('Admission expired or proof invalid. Restart verification.',403);
   if (path === DECLINE) return decline(db,request,now);
   if (path === '/verify') {
-    if (method === 'GET') await record(db,request,'verification_opened','/verify',now);
+    // Separate the visit log budget from admission. Refreshing never consumes a verification attempt.
+    if (method === 'GET') {
+      const logAllowed = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER, 'visit-log:')
+        .then(limited => limited === null, () => false);
+      if (logAllowed) await record(db,request,'verification_opened','/verify',now);
+    }
     const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY);
     // The retired one-hour cookie from the previous site can never authorize a request here.
     const clear = /(?:^|;\s*)__Host-lab_access=/.test(request.headers.get('Cookie') || '');
     return documentResponse(html,method,clear ? {'Set-Cookie':'__Host-lab_access=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0'} : {});
   }
-  if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
-  return redirect(gateFor(path));
+  return response('Not found',404);
 }
 /* PACK:ACCOUNTS_CODE */
 /* PACK:REVIEW_CODE */

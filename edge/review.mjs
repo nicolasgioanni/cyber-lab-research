@@ -1,16 +1,18 @@
 // Packaged in the same Worker as the session verifier. The owner is enrolled through D1.
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const OWNER_SESSION = `SELECT 1 FROM account_owner o
+// Evaluate deadlines in D1 at the statement that reads or changes the protected data.
+const FRESH_OWNER_SIGN_IN = 's.authenticated_at > unixepoch()-600';
+const OWNER_SESSION = `SELECT ${FRESH_OWNER_SIGN_IN} AS fresh FROM account_owner o
   JOIN account_requests r ON r.id=o.account_id AND r.status='active'
   JOIN account_sessions s ON s.account_id=r.id
-  WHERE o.singleton=1 AND o.account_id=? AND s.digest=? AND s.expires_at>?`;
+  WHERE o.singleton=1 AND o.account_id=? AND s.digest=? AND s.expires_at>unixepoch()`;
 const DECISIONS = new Map([['approve',['pending','active']], ['deny',['pending','denied']],
   ['revoke',['active','revoked']]]);
 function reviewJson(data, status = 200) {
   return response(JSON.stringify(data),status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
 }
 
-async function reviewInput(request) {
+async function reviewInput(request, maxBytes) {
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '')) return null;
   const reader = request.body.getReader();
   const chunks = [];
@@ -19,7 +21,7 @@ async function reviewInput(request) {
     const {done,value} = await reader.read();
     if (done) break;
     bytes += value.byteLength;
-    if (bytes > 512) { await reader.cancel(); return null; }
+    if (bytes > maxBytes) { await reader.cancel(); return null; }
     chunks.push(value);
   }
   try {
@@ -28,12 +30,12 @@ async function reviewInput(request) {
   } catch { return null; }
 }
 
-async function privateRoute(request,env,path,now) {
+async function privateRoute(request,env,path) {
   const doc = path === '/dashboard' || path === '/review';
   const principal = await LabAccounts.sessionPrincipal(request,env);
   if (!principal) return doc ? redirect('/login') : reviewJson({error:'Sign in to continue.'},401);
   const db = env.LAB_EVENTS;
-  const ownerArgs = [principal.id,principal.sessionDigest,now];
+  const ownerArgs = [principal.id,principal.sessionDigest];
   const owner = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
   if (path === '/dashboard') {
     const review = owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
@@ -48,28 +50,64 @@ async function privateRoute(request,env,path,now) {
       return reviewJson({error:'Invalid review filter.'},400);
     if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
     const page = await db.prepare(`SELECT id,label,status,created_at FROM account_requests
-      WHERE status=? AND (status='active' OR expires_at>?) AND id>? AND id<>?
+      WHERE status=? AND (status='active' OR expires_at>unixepoch()) AND id>? AND id<>?
       AND EXISTS (${OWNER_SESSION}) ORDER BY id LIMIT 51`)
-      .bind(status,now,after,principal.id,...ownerArgs).all();
+      .bind(status,after,principal.id,...ownerArgs).all();
     const items = page.results.slice(0,50);
     return reviewJson({items,after:page.results.length>50 ? items.at(-1).id : null});
   }
-  if (now-principal.authenticatedAt >= 600)
-    return reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
-  const input = await reviewInput(request);
+  const reauthenticate = () => reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
+  if (!owner.fresh) return reauthenticate();
+  const issuing = path === REVIEW_OPTIONS;
+  const input = await reviewInput(request, issuing ? 512 : 32768);
   if (!input || input.id === principal.id) return reviewJson({error:'Invalid access decision.'},400);
   const [previous,next] = DECISIONS.get(input.action);
+  const account = await db.prepare("SELECT credential_id,user_handle,public_key,counter FROM account_requests WHERE id=? AND status='active'")
+    .bind(principal.id).first();
+  if (!account) return reauthenticate();
+  const args = [principal.sessionDigest,principal.id,input.id,input.action];
+  if (issuing) {
+    const options = await LabAccounts.ownerDecisionOptions(account.credential_id);
+    const inserted = await db.batch([
+      db.prepare('DELETE FROM account_review_challenges WHERE expires_at<=unixepoch()'),
+      db.prepare(`INSERT INTO account_review_challenges(challenge,session_digest,actor,target,decision,expires_at)
+        SELECT ?,?,?,?,?,unixepoch()+120 WHERE EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN})
+        AND EXISTS (SELECT 1 FROM account_requests WHERE id=? AND status=? AND (status='active' OR expires_at>unixepoch()))
+        AND (SELECT COUNT(*) FROM account_review_challenges WHERE session_digest=?)<24`)
+        .bind(options.challenge,...args,...ownerArgs,input.id,previous,principal.sessionDigest)
+    ]);
+    if (inserted[1].meta.changes === 1) return reviewJson(options);
+    return reviewJson({error:'Refresh the queue or wait for unfinished confirmations to expire.'},409);
+  }
+
+  if (typeof input.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.challenge) || !input.credential)
+    return reviewJson({error:'Confirm this decision with your passkey.'},400);
+  const proofArgs = [input.challenge,...args];
+  const proofSelect = 'SELECT 1 FROM account_review_challenges WHERE challenge=? AND session_digest=? AND actor=? AND target=? AND decision=? AND expires_at>unixepoch()';
+  const stale = () => reviewJson({error:'This confirmation expired or the request changed. Review the request again.'},409);
+  if (!await db.prepare(proofSelect).bind(...proofArgs).first()) return stale();
+  const newCounter = await LabAccounts.ownerDecisionCounter(account,input.credential,input.challenge);
+  if (newCounter === null) return reviewJson({error:'The passkey did not verify this decision.'},400);
   const receipt = crypto.randomUUID();
-  // D1 serializes this batch. A stale screen, logout or a competing decision cannot create an audit-only grant.
+  // A unique audit receipt authorizes the related updates in this single D1 transaction.
+  // Recheck session, target, owner key, signature counter and unused proof at write time.
   const change = await db.batch([
     db.prepare(`INSERT INTO account_review_log(id,at,actor,target,decision)
-      SELECT ?,?,?,id,? FROM account_requests WHERE id=? AND status=? AND (status='active' OR expires_at>?)
-      AND EXISTS (${OWNER_SESSION} AND s.authenticated_at>?)`)
-      .bind(receipt,now,principal.id,input.action,input.id,previous,now,...ownerArgs,now-600),
+      SELECT ?,unixepoch(),?,id,? FROM account_requests WHERE id=? AND status=? AND (status='active' OR expires_at>unixepoch())
+      AND EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN} AND r.credential_id=? AND r.public_key=? AND r.counter=?)
+      AND EXISTS (${proofSelect})`)
+      .bind(receipt,principal.id,input.action,input.id,previous,...ownerArgs,
+        account.credential_id,account.public_key,account.counter,...proofArgs),
     db.prepare(`UPDATE account_requests SET status=? WHERE id=? AND status=?
       AND EXISTS (SELECT 1 FROM account_review_log WHERE id=?)`).bind(next,input.id,previous,receipt),
-    db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now-90*86400)
+    db.prepare('UPDATE account_requests SET counter=? WHERE id=? AND EXISTS (SELECT 1 FROM account_review_log WHERE id=?)')
+      .bind(newCounter,principal.id,receipt),
+    db.prepare('DELETE FROM account_review_challenges WHERE challenge=? AND session_digest=? AND actor=? AND target=? AND decision=?')
+      .bind(...proofArgs),
+    db.prepare('DELETE FROM account_review_log WHERE at<=unixepoch()-90*86400')
   ]);
-  return change[1].meta.changes === 1 ? reviewJson({status:next}) :
-    reviewJson({error:'Access changed or the request expired. Reload the queue.'},409);
+  if (change[1].meta.changes === 1) return reviewJson({status:next});
+  const current = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
+  if (!current?.fresh) return reauthenticate();
+  return reviewJson({error:'Access changed or the request expired. Reload the queue.'},409);
 }

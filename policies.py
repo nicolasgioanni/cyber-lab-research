@@ -5,8 +5,8 @@ from html import escape
 import json
 
 
-EFFECTIVE_DATE = "2026-12-08"
-DATE_LABEL = "December 8, 2026"
+EFFECTIVE_DATE = "2026-12-10"
+DATE_LABEL = "December 10, 2026"
 # The same document can be read inside an admitted visit, where provider-injected
 # decoder scripts do not run. Keep the published reporting link usable in both views.
 CONTACT = '<!--email_off--><a href="mailto:ngioanni@uw.edu">ngioanni@uw.edu</a><!--/email_off-->'
@@ -53,12 +53,12 @@ POLICIES = {
          "When your browser opens verification, the lab starts recording admission events. Each event can include the time, the connecting IP address, the country estimated from that address, a route category such as verification or acceptance, the access decision, and a shortened user-agent string supplied by your browser. A successful acceptance also records the revision of the policies presented to you.",
          "An IP address can be shared by several visitors, and a country estimate can reflect a VPN or a network gateway. The lab uses these fields to investigate repeated failures and service abuse and to establish which terms a visitor accepted."),
         ("Optional dashboard accounts",
-         "The same seven-day security log records the route and outcome of account checks, with the connection details described above. The logging code excludes form contents, passkey responses and session cookies.",
+         "The lab may record registration and sign-in decisions in the seven-day security log, with the route category and connection details described above. The logging code excludes form contents, passkey responses and session cookies.",
          "At sign-up, the lab records the label you enter, an assigned request reference and user identifier, the date of registration, the policy revision, and your request status. Choose a label you are comfortable sharing privately with the operator. A label is self-reported. The operator uses the request reference to review your application and may verify it with you separately.",
          f"The lab stores a passkey credential identifier, public verification key and authentication counter so it can check future sign-ins. Your device or passkey manager handles the private key and any local biometric or PIN verification. The lab receives the signed verification result. {WEBAUTHN}",
-         "A successful sign-in creates temporary session data. The lab records review decisions and their times, the account concerned, and an operator identifier when the owner acts through the review interface. These records support access decisions, revocation and investigation of account problems."),
+         "A successful sign-in creates temporary session data. A passkey challenge connects an individual owner decision to the owner’s session, the request reference and the proposed action. An unused challenge stops working after two minutes. Its record can remain until cleanup or deletion of its parent session. The lab records review decisions and their times, the account concerned, and an operator identifier when the owner acts through the review interface. These records support access decisions, revocation and investigation of account problems."),
         ("Hosting and browser verification",
-         f"Cloudflare receives requests to this hostname, delivers pages, and processes security events. Its Turnstile service evaluates browser and connection signals when you open verification, before you make an admission choice. Cloudflare processes signals on behalf of the lab to protect this site and independently uses signals to improve its bot detection. Cloudflare describes its processing locations, safeguards, and privacy contacts in its own notices. {CF_PRIVACY} · {CF_TURNSTILE}"),
+         f"Cloudflare receives requests to this hostname, delivers pages, and processes security events. Turnstile begins checking browser and connection signals when you open the visitor verification, sign-in or access request page. This check starts before you accept the visitor notice or submit an account form. Cloudflare processes signals on behalf of the lab to protect this site and independently uses signals to improve its bot detection. Cloudflare describes its processing locations, safeguards, and privacy contacts in its own notices. {CF_PRIVACY} · {CF_TURNSTILE}"),
         ("Who can receive information",
          "Cloudflare hosts the account database and serves the dashboard. The operator can inspect visitor and account records to review requests, maintain the service, diagnose failures and investigate misuse. The lab may disclose relevant information when required by law. The lab uses no advertising trackers and does not sell these records or publish them as research data.",
          f"Following a research repository link takes you to GitHub. GitHub receives that request and applies its own account, device, and privacy practices. {GH_PRIVACY}"),
@@ -82,7 +82,7 @@ POLICIES = {
         ("Dashboard sign-in and passkeys",
          "Starting registration or sign-in sets a temporary, host-only transaction cookie. The lab checks it when you finish the passkey step and clears it on normal completion. An abandoned challenge expires in five minutes. The service keeps short-lived hashes of the transaction cookie and browser verification token to check the transaction.",
          "A dashboard sign-in uses an essential, HTTPS-only cookie scoped to the lab hostname. Page scripts cannot read it. The session has a one-hour limit. Signing out ends the session. Revoking account access prevents an existing session from opening the dashboard.",
-         f"Your device or passkey manager stores the passkey according to its own settings. It may offer to sync the credential across your devices. Clearing this site's cookies does not remove that credential from your passkey manager or close your lab account. {WEBAUTHN}"),
+         f"Your device or passkey manager stores the passkey according to its own settings. It may offer to sync the credential across your devices. Clearing this site's cookies does not remove that credential from your passkey manager or close your lab account. If you select Copy request ID, the reference goes to your device’s clipboard. Your device controls clipboard history and sharing. {WEBAUTHN}"),
         ("Cloudflare protection",
          f"Cloudflare may use security cookies or browser signals to distinguish legitimate requests from automated abuse. Which cookies appear depends on the protection Cloudflare applies to a request. Its documentation identifies their purposes and lifetimes. {CF_COOKIES} · {CF_TURNSTILE}"),
         ("Your browser controls",

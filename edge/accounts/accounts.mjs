@@ -135,10 +135,11 @@ async function options(request, env, data, kind, fetcher, revision) {
 
 function readChallenge(credential, kind) {
   try {
-    if (credential.type !== 'public-key' || !/^[\w-]{1,1364}$/.test(credential.id) ||
+    if (credential.type !== 'public-key' || typeof credential.id !== 'string' || !/^[\w-]{1,1364}$/.test(credential.id) ||
         credential.id !== credential.rawId) throw new Error();
     const client = JSON.parse(isoBase64URL.toUTF8String(credential.response.clientDataJSON));
-    if (!NONCE.test(client.challenge) || client.origin !== ORIGIN || client.crossOrigin === true ||
+    if (typeof client.challenge !== 'string' || !NONCE.test(client.challenge) || client.origin !== ORIGIN ||
+        (client.crossOrigin !== undefined && client.crossOrigin !== false) ||
         client.topOrigin !== undefined || client.type !== (kind === 'register' ? 'webauthn.create' : 'webauthn.get'))
       throw new Error();
     return client.challenge;
@@ -168,33 +169,51 @@ async function register(db, row, credential, revision) {
   return {status:'pending',requestId:id};
 }
 
+async function assertionCounter(account, credential, challenge) {
+  try {
+    const verified = await verifyAuthenticationResponse({response:credential, expectedOrigin:ORIGIN,
+      expectedRPID:RP, expectedChallenge:challenge, requireUserVerification:true,
+      credential:{id:account.credential_id, publicKey:isoBase64URL.toBuffer(account.public_key), counter:account.counter}});
+    return verified.verified ? verified.authenticationInfo.newCounter : null;
+  } catch { return null; }
+}
+
+export function ownerDecisionOptions(credentialId) {
+  return generateAuthenticationOptions({rpID:RP, allowCredentials:[{id:credentialId}],
+    userVerification:'required', timeout:120000});
+}
+
+export async function ownerDecisionCounter(account, credential, challenge) {
+  try {
+    if (readChallenge(credential,'login') !== challenge || account.credential_id !== credential.id) return null;
+    const handle = credential.response.userHandle;
+    if (handle != null && handle !== account.user_handle) return null;
+    return await assertionCounter(account, credential, challenge);
+  } catch { return null; }
+}
+
 async function login(request, db, row, credential) {
   const account = await db.prepare(
     "SELECT id,credential_id,user_handle,public_key,counter FROM account_requests WHERE credential_id=? AND status='active'"
   ).bind(credential.id).first();
   if (!account || credential.response.userHandle !== account.user_handle) reject(403, 'Sign-in unavailable.');
-  let newCounter;
-  try {
-    const verified = await verifyAuthenticationResponse({response:credential, expectedOrigin:ORIGIN,
-      expectedRPID:RP, expectedChallenge:row.challenge, requireUserVerification:true,
-      credential:{id:account.credential_id, publicKey:isoBase64URL.toBuffer(account.public_key), counter:account.counter}});
-    if (!verified.verified) throw new Error();
-    newCounter = verified.authenticationInfo.newCounter;
-  } catch { reject(403, 'Sign-in unavailable.'); }
-  const secret = opaque(), digest = await hash(secret), now = seconds();
+  const newCounter = await assertionCounter(account, credential, row.challenge);
+  if (newCounter === null) reject(403, 'Sign-in unavailable.');
+  const secret = opaque(), digest = await hash(secret);
   const old = readCookie(request, COOKIE);
   // D1 runs the batch in one transaction. An intervening approval change or counter update
   // prevents minting a session, even when two independent challenges finish together.
   const results = await db.batch([
     db.prepare('INSERT INTO account_sessions(digest,account_id,authenticated_at,expires_at)' +
-      " SELECT ?,id,?,? FROM account_requests WHERE id=? AND status='active' AND counter=?")
-      .bind(digest,now,now + SESSION_AGE,account.id,account.counter),
+      " SELECT ?,id,unixepoch(),unixepoch()+? FROM account_requests WHERE id=? AND status='active' AND counter=?")
+      .bind(digest,SESSION_AGE,account.id,account.counter),
     db.prepare("UPDATE account_requests SET counter=? WHERE id=? AND counter=? AND status='active'")
       .bind(newCounter,account.id,account.counter),
     db.prepare('DELETE FROM account_sessions WHERE digest=? AND EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)')
       .bind(old ? await hash(old) : '',digest),
-    db.prepare('DELETE FROM account_sessions WHERE digest IN (SELECT digest FROM account_sessions WHERE account_id=? AND digest<>?' +
-      ' ORDER BY authenticated_at DESC,rowid DESC LIMIT -1 OFFSET 9)').bind(account.id,digest),
+    db.prepare('DELETE FROM account_sessions WHERE EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)' +
+      ' AND digest IN (SELECT digest FROM account_sessions WHERE account_id=? AND digest<>?' +
+      ' ORDER BY authenticated_at DESC,rowid DESC LIMIT -1 OFFSET 9)').bind(digest,account.id,digest),
   ]);
   if (!results[0].meta.changes) reject(403, 'Sign-in unavailable.');
   return cookie(COOKIE, secret, SESSION_AGE);
@@ -207,8 +226,8 @@ async function verify(request, env, data, kind, revision) {
   if (!secret) reject(403, 'Start a new passkey check.');
   const db = env.LAB_EVENTS;
   const row = await db.prepare('UPDATE account_challenges SET consumed=1 ' +
-    'WHERE challenge=? AND cookie_hash=? AND kind=? AND expires_at>? AND consumed=0 RETURNING *')
-    .bind(challenge, await hash(secret), kind, seconds()).first();
+    'WHERE challenge=? AND cookie_hash=? AND kind=? AND expires_at>unixepoch() AND consumed=0 RETURNING *')
+    .bind(challenge, await hash(secret), kind).first();
   const cookies = [cookie(name,'',0)];
   if (!row) return reply(403,{error:'Start a new passkey check.'},cookies);
   try {
@@ -226,12 +245,12 @@ export async function sessionPrincipal(request, env) {
   const secret = readCookie(request, COOKIE);
   if (!secret) return null;
   return env.LAB_EVENTS.prepare('SELECT r.id,s.authenticated_at AS authenticatedAt,s.digest AS sessionDigest FROM account_sessions s' +
-    " JOIN account_requests r ON r.id=s.account_id WHERE s.digest=? AND s.expires_at>? AND r.status='active'")
-    .bind(await hash(secret),seconds()).first();
+    " JOIN account_requests r ON r.id=s.account_id WHERE s.digest=? AND s.expires_at>unixepoch() AND r.status='active'")
+    .bind(await hash(secret)).first();
 }
 export async function authorizedSession(request, env) { return !!(await sessionPrincipal(request,env)); }
 
-export async function accountApi(request, env, fetcher = fetch, policyRevision) {
+export async function accountApi(request, env, fetcher = fetch, policyRevision, onLogout) {
   const url = new URL(request.url);
   if (url.origin !== ORIGIN || !url.pathname.startsWith(PREFIX) || !ENDPOINTS.has(url.pathname.slice(PREFIX.length)))
     return reply(404,{error:'Unavailable.'});
@@ -245,7 +264,14 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision) 
     if (stage === 'options') return await options(request,env,data,kind,fetcher,policyRevision);
     if (stage === 'verify') return await verify(request,env,data,kind,policyRevision);
     const secret = readCookie(request,COOKIE);
-    if (secret) await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest=?').bind(await hash(secret)).run();
+    if (secret) {
+      const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest=? AND expires_at>unixepoch()')
+        .bind(await hash(secret)).run();
+      if (revoked.meta.changes && onLogout) {
+        // Session revocation has committed. A telemetry outage must not block the browser cookie deletion.
+        try { await onLogout(); } catch { console.error('Logout event could not be recorded.'); }
+      }
+    }
     return reply(204,null,[cookie(COOKIE,'',0)]);
   } catch (e) {
     if (e instanceof Rejection) return reply(e.status,{error:e.message});
