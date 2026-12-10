@@ -144,6 +144,62 @@
   }
   const next = button('Load more',() => load(true));
   list.after(next);
+  const security = document.getElementById('security-summary');
+  const securityMessage = document.getElementById('security-status');
+  const securityResults = document.getElementById('security-results');
+  const refresh = document.getElementById('security-refresh');
+  let summaryRead;
+  const metrics = [
+    ['Sources with 5 or more recorded sign-in denials in 15 minutes', 'repeatedSignInSources'],
+    ['Recorded owner confirmation failures', 'failedOwnerConfirmations'],
+    ['Permission changes', 'permissionChanges'],
+    ['Queue reads', 'queueReads'],
+    ['Service failure samples', 'serviceFailureSamples'],
+    ['Rate limit samples', 'rateLimitSamples']
+  ];
+  function clearSummary() {
+    summaryRead?.abort();
+    summaryRead = null;
+    securityResults.replaceChildren();
+    securityMessage.textContent = '';
+    refresh.disabled = false;
+  }
+  async function loadSummary() {
+    clearSummary();
+    if (!security.open || document.hidden) return;
+    const current = new AbortController();
+    summaryRead = current;
+    refresh.disabled = true;
+    securityMessage.textContent = 'Loading security summary…';
+    try {
+      const data = await api('/api/review/security-summary', {
+        signal:AbortSignal.any([current.signal,AbortSignal.timeout(15000)])
+      });
+      if (summaryRead !== current) return;
+      const values = metrics.map(([label, key]) => {
+        if (!Number.isSafeInteger(data[key]) || data[key] < 0) throw Error('Security summary unavailable.');
+        return [label, String(data[key])];
+      });
+      const cleanupTime = data.lastCleanup && new Date(data.lastCleanup * 1000).toLocaleString();
+      const cleanup = data.cleanupStatus === 'current' && cleanupTime ? cleanupTime :
+        data.cleanupStatus === 'stale' && cleanupTime ? 'Overdue · last success ' + cleanupTime : 'Awaiting first report';
+      values.push(['Last successful cleanup',cleanup]);
+      for (const [label,value] of values) {
+        const term = document.createElement('dt'), description = document.createElement('dd');
+        term.textContent = label;
+        description.textContent = value;
+        securityResults.append(term, description);
+      }
+      securityMessage.textContent = 'Past 24 hours unless indicated. Each route records at most one sample per outcome per minute. Updated ' +
+        new Date(data.asOf * 1000).toLocaleString() + '.';
+    } catch (err) {
+      if (summaryRead === current) securityMessage.textContent = err.message;
+    } finally {
+      if (summaryRead === current) { summaryRead = null; refresh.disabled = false; }
+    }
+  }
+  security.addEventListener('toggle',loadSummary);
+  refresh.addEventListener('click',loadSummary);
   function forgetQueue() {
     epoch++;
     requestNumber++;
@@ -153,14 +209,15 @@
     list.replaceChildren();
     next.hidden = true;
     message.textContent = '';
+    clearSummary();
     dismiss();
   }
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) forgetQueue();
-    else load(false);
+    else { load(false); loadSummary(); }
   });
   window.addEventListener('pagehide', forgetQueue);
-  window.addEventListener('pageshow', event => { if (event.persisted) load(false); });
+  window.addEventListener('pageshow', event => { if (event.persisted) { load(false); loadSummary(); } });
   window.addEventListener('lab-session-ended', forgetQueue);
   load(false);
 })();

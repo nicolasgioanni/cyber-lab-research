@@ -75,20 +75,29 @@ async function input(request, maxBytes) {
     reject(400, 'Invalid JSON request.');
   }
 }
-async function botCheck(request, env, token, kind, fetcher) {
-  if (!env.TURNSTILE_SECRET_KEY) reject(503, 'Verification temporarily unavailable.');
-  if (typeof token !== 'string' || !token || token.length > 2048) reject(403, 'Browser check required.');
-  const params = new URLSearchParams({secret:env.TURNSTILE_SECRET_KEY, response:token});
+export class TurnstileUnavailable extends Error {}
+
+export async function siteverify(request, secret, token, fetcher) {
+  const params = new URLSearchParams({secret, response:token});
   const ip = request.headers.get('CF-Connecting-IP');
   if (ip) params.set('remoteip', ip);
-  let data;
   try {
     const response = await fetcher('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method:'POST', body:params, redirect:'manual', signal:AbortSignal.timeout(8000),
     });
-    if (!response.ok) throw new Error();
-    data = await response.json();
-  } catch { reject(503, 'Verification temporarily unavailable.'); }
+    if (!response.ok) throw new TurnstileUnavailable();
+    const data = await response.json();
+    if (typeof data?.success !== 'boolean' || data['error-codes']?.some(code =>
+      ['internal-error','bad-request','missing-input-secret','invalid-input-secret'].includes(code))) {
+      throw new TurnstileUnavailable();
+    }
+    return data;
+  } catch { throw new TurnstileUnavailable(); }
+}
+async function botCheck(request, env, token, kind, fetcher) {
+  if (!env.TURNSTILE_SECRET_KEY) throw new TurnstileUnavailable();
+  if (typeof token !== 'string' || !token || token.length > 2048) reject(403, 'Browser check required.');
+  const data = await siteverify(request, env.TURNSTILE_SECRET_KEY, token, fetcher);
   if (data?.success !== true || data.hostname !== RP || data.action !== 'lab_' + kind)
     reject(403, 'Browser check required.');
 }
@@ -250,7 +259,7 @@ export async function sessionPrincipal(request, env) {
 }
 export async function authorizedSession(request, env) { return !!(await sessionPrincipal(request,env)); }
 
-export async function accountApi(request, env, fetcher = fetch, policyRevision, onLogout) {
+export async function accountApi(request, env, fetcher = fetch, policyRevision, onLogout, onProviderFailure) {
   const url = new URL(request.url);
   if (url.origin !== ORIGIN || !url.pathname.startsWith(PREFIX) || !ENDPOINTS.has(url.pathname.slice(PREFIX.length)))
     return reply(404,{error:'Unavailable.'});
@@ -274,6 +283,10 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision, 
     }
     return reply(204,null,[cookie(COOKIE,'',0)]);
   } catch (e) {
+    if (e instanceof TurnstileUnavailable) {
+      onProviderFailure?.();
+      return reply(503,{error:'Verification temporarily unavailable.'});
+    }
     if (e instanceof Rejection) return reply(e.status,{error:e.message});
     return reply(503,{error:'Account service temporarily unavailable.'});
   }

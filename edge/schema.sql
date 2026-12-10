@@ -9,6 +9,21 @@ CREATE TABLE IF NOT EXISTS access_events (
   policy_revision TEXT
 );
 CREATE INDEX IF NOT EXISTS access_events_at ON access_events(at);
+-- One anonymous observation per minute, route class and outcome across all isolates.
+CREATE TABLE IF NOT EXISTS security_samples (
+  at INTEGER NOT NULL,
+  event TEXT NOT NULL,
+  route TEXT NOT NULL,
+  PRIMARY KEY (at,event,route)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS security_samples_expire AFTER INSERT ON security_samples
+BEGIN
+  DELETE FROM security_samples WHERE at<=NEW.at-604800;
+END;
+CREATE TABLE IF NOT EXISTS retention_health (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+  last_success INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS admission_keys (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   secret TEXT NOT NULL
@@ -31,6 +46,21 @@ CREATE TABLE IF NOT EXISTS account_owner (
   account_id TEXT PRIMARY KEY REFERENCES account_requests(id) ON DELETE CASCADE,
   singleton INTEGER NOT NULL UNIQUE CHECK (singleton = 1)
 );
+-- Owner recovery can also occur in the Cloudflare console. Record a category
+-- without inventing an actor identity or copying account IDs into visitor logs.
+CREATE TRIGGER IF NOT EXISTS observe_owner_assignment AFTER INSERT ON account_owner
+BEGIN
+  INSERT INTO access_events(at,event,path) VALUES(unixepoch(),'owner_role_changed','/owner-role');
+END;
+CREATE TRIGGER IF NOT EXISTS observe_owner_transfer AFTER UPDATE OF account_id ON account_owner
+WHEN OLD.account_id<>NEW.account_id
+BEGIN
+  INSERT INTO access_events(at,event,path) VALUES(unixepoch(),'owner_role_changed','/owner-role');
+END;
+CREATE TRIGGER IF NOT EXISTS observe_owner_removal AFTER DELETE ON account_owner
+BEGIN
+  INSERT INTO access_events(at,event,path) VALUES(unixepoch(),'owner_role_changed','/owner-role');
+END;
 CREATE TRIGGER IF NOT EXISTS account_owner_activate
 AFTER INSERT ON account_owner
 BEGIN
