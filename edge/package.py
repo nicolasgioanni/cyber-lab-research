@@ -16,7 +16,7 @@ SITE = ROOT / "site"
 # Only files in this list may be served before admission. Dependency order matters:
 # styles reference the fingerprinted font, then HTML references the final styles.
 ASSETS = ("OFL.txt", "portfolio-LICENSE.txt", "lab-mark.png", "space-grotesk-latin.woff2",
-          "theme.js", "admission.js", "accounts.js", "session.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "study.css")
+          "theme.js", "admission.js", "accounts.js", "session.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "portal.css")
 CSS_URL = re.compile(r"""url\(\s*(["']?)([^)'"]+)\1\s*\)""")
 HTML_ASSET = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])((?:\./|/)?assets/[^"']+)\2""")
 RELEASE_HASH = re.compile(r"\.[0-9a-f]{16}(?=\.[^.]+$)")
@@ -46,7 +46,7 @@ def render_document(path, asset_urls):
     page = HTML_ASSET.sub(rewrite_asset, path.read_text())
     assets = PageAssets()
     assets.feed(page)
-    required = {asset_urls["/assets/" + name] for name in ("portfolio-tokens.css", "study.css", "theme.js")}
+    required = {asset_urls["/assets/" + name] for name in ("portfolio-tokens.css", "portal.css", "theme.js")}
     if not required.issubset(assets.urls) or assets.urls.difference(asset_urls.values()):
         raise ValueError(f"{path.name} references unsupported assets or omits its theme, styles or script")
     return page
@@ -89,7 +89,7 @@ def package(output):
     allowed = set(files) | OUTPUT_FILES
     stale = [p for p in output.rglob("*") if p.is_file() and p.relative_to(output).as_posix() not in allowed]
     # Rebuild outputs from previous releases without accepting arbitrary static files.
-    known_assets = set(ASSETS) | {"portrait.png", "study.js"}
+    known_assets = set(ASSETS) | {"portrait.png", "study.js", "study.css"}
     for path in stale:
         if path.parent != output / "assets" or RELEASE_HASH.sub("", path.name) not in known_assets:
             raise ValueError(f"Unexpected file {path}. Use a fresh output directory.")
