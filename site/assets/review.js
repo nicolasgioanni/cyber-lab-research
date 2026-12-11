@@ -26,6 +26,7 @@ window.addEventListener('lab-private-ready', () => {
   }
   async function api(url,options) {
     const response = await window.labBrowserSession.fetch(url,{signal:AbortSignal.timeout(15000),...options});
+    if (suspended) throw new DOMException('Review closed.', 'AbortError');
     if (response.status === 401 || response.status === 403) {
       window.dispatchEvent(new Event('lab-session-ended'));
       throw Error('Sign in again to continue.');
