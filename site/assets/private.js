@@ -79,7 +79,7 @@
     for (const selector of ['#lab-main', '.main-navigation', '.mobile-navigation__routes']) {
       document.querySelector(selector).replaceChildren();
     }
-    document.title = 'Session check · Research Lab';
+    document.title = 'Session check · Cyber Lab';
     mounted = false;
     verify();
   }
@@ -87,7 +87,7 @@
   function retryView() {
     if (closed) return;
     closeDocument();
-    document.title = 'Session check · Research Lab';
+    document.title = 'Session check · Cyber Lab';
     const main = document.createElement('main');
     main.className = 'page-container';
     const panel = document.createElement('section');

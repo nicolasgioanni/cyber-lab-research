@@ -132,7 +132,7 @@ async function options(request, env, data, kind, fetcher, revision) {
   const now = seconds();
   await pruneAccounts(db, now);
   const config = kind === 'register'
-    ? await generateRegistrationOptions({rpID:RP, rpName:'Research Lab', userName:label, userDisplayName:label,
+    ? await generateRegistrationOptions({rpID:RP, rpName:'Cyber Lab', userName:label, userDisplayName:label,
         timeout:120000, attestationType:'none', supportedAlgorithmIDs:ALGORITHMS,
         authenticatorSelection:{residentKey:'required', userVerification:'required'}})
     : await generateAuthenticationOptions({rpID:RP, userVerification:'required', timeout:120000});

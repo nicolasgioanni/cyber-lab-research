@@ -115,7 +115,7 @@ test('provider validation is bound to the hostname, action and page public key, 
   assert.equal(select(e,'SELECT * FROM admission_proofs').length,1);
 });
 
-test('only one duplicate signed acceptance succeeds and only its POST returns the research',async()=>{
+test('only one duplicate signed acceptance succeeds and only its POST returns the portal',async()=>{
   const e=env(),id=await identity(),wrong=await identity();
   assert.equal(id.privateKey.extractable,false);
   const n=await notice(e,id);
@@ -131,7 +131,7 @@ test('only one duplicate signed acceptance succeeds and only its POST returns th
   const responses=await Promise.all([accept(e,n,proof),accept(e,n,proof)]);
   assert.deepEqual(responses.map(r=>r.status).sort(),[200,403]);
   const win=responses.find(r=>r.ok);
-  assert.match(await win.text(),/Gitleaks/);
+  assert.match(await win.text(),/data-portal-home/);
   assert.match(win.headers.get('Set-Cookie'),/Max-Age=0/);
   assert.match(win.headers.get('Cache-Control'),/no-store/);
   assert.equal((await accept(e,n,proof)).status,403);
@@ -191,8 +191,10 @@ test('disabled edge or missing database fails closed, with immutable shell asset
     assert.ok(name.includes('.'+createHash('sha256').update(data).digest('hex').slice(0,16)+'.'),name);
     assert.match((await call(e,url)).headers.get('Cache-Control'),/immutable/);
   }
-  const current=await call(e,'/assets/study.css');
-  const stale=await call(e,'/assets/study.0000000000000000.css');
+  const current=await call(e,'/assets/portal.css');
+  const stale=await call(e,'/assets/portal.0000000000000000.css');
+  assert.equal((await call(e,'/assets/study.css')).status,404);
+  assert.equal((await call(e,'/assets/study.0000000000000000.css')).status,404);
   assert.equal(current.status,303);
   assert.equal(current.headers.get('Location'),stale.headers.get('Location'));
   e.LAB_EVENTS.engine.close();
@@ -273,15 +275,74 @@ test('only published policy documents open without admission, including during a
     assert.equal((await call({},path,{otherHost:'https://demo.pages.dev'})).headers.get('Location'),host+path);
   }
   const e = env();
-  for (const path of ['/agents','/validation','/retrieval']) {
-    assert.equal((await call(e,path)).headers.get('Location'), '/verify?view='+path.slice(1));
-    assert.equal((await call({},path,{otherHost:'https://demo.pages.dev'})).headers.get('Location'),
-      host+'/verify?view='+path.slice(1));
+  for (const path of ['/agents','/validation','/retrieval','/verify?view=agents',
+    '/verify?view=validation','/verify?view=retrieval','/verify?view=unknown','/verify?view=']) {
+    for (const [origin,destination] of [[host,'/verify'],['https://demo.pages.dev',host+'/verify']]) {
+      const result=await call(e,path,{otherHost:origin});
+      assert.equal(result.status,303,path);
+      assert.equal(result.headers.get('Location'),destination,path);
+      assert.equal(await result.text(),'');
+    }
   }
   for (const path of ['/terms.html','/privacy/index.html','/access-notice/extra','/entry','/index.html']) {
     const result = await call(e,path);
     assert.equal(result.status,303);
     assert.equal(result.headers.get('Location'),'/verify');
+  }
+});
+
+test('guests receive just the portal and public notices, including in raw HTML, metadata and assets',async()=>{
+  const e=env();
+  await call(e,'/login');
+  const applicant=accountFixture(e,'pending');
+  const marker='Pending applicant '+crypto.randomUUID();
+  e.LAB_EVENTS.engine.prepare('UPDATE account_requests SET label=? WHERE id=?').run(marker,applicant.id);
+  const key=await identity(), grant=await notice(e,key);
+  const result=await accept(e,grant,await sign(key,grant));
+  assert.equal(result.status,200);
+  assert.match(result.headers.get('Cache-Control'),/no-store/);
+  const home=await result.text();
+  const main=home.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1];
+  assert.ok(main,'the admitted document must have a main region');
+  assert.match(main,/data-portal-home/);
+  assert.equal(main.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim(),'Cyber Lab Sign in Request access');
+  assert.deepEqual([...main.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)].map(m=>m[1]),['/login','/signup']);
+
+  const guestPages=['/verify','/login','/signup','/exit','/access-notice','/privacy','/cookies','/terms','/security','/ai-disclosure'];
+  const studies=/data-research-view|engine-workflow|Security remediation engine|Planned workflow|Trace the advisory|Detecting committed secrets|Patching a dependency|Gitleaks|CVE-2022-25883|npm-remediation-001|Retrieval-augmented|github\.com\/nicolasgioanni\/cyber-lab-research|(?:["'/])(?:agents|validation|retrieval)(?:[/"'#?]|$)/i;
+  function checkContent(text,source) {
+    assert.equal(text.match(studies)?.[0],undefined,source);
+    assert.ok(!text.includes(marker) && !text.includes(applicant.id),source);
+  }
+  const allowedProviders=new Set(['https://developers.cloudflare.com','https://docs.github.com',
+    'https://www.cloudflare.com','https://www.w3.org']);
+  function checkDocument(html,source) {
+    checkContent(html,source);
+    for (const [,href] of html.matchAll(/<a\b[^>]*?\bhref=["']([^"']+)["']/gi)) {
+      const url=new URL(href,host);
+      if (url.origin===host || url.href==='mailto:ngioanni@uw.edu') continue;
+      assert.ok(allowedProviders.has(url.origin),source+' unexpected link: '+url.origin);
+    }
+  }
+  checkDocument(home,'complete admission response');
+  for (const path of guestPages) {
+    const document=await call(e,path);
+    assert.equal(document.status,200,path);
+    const html=await document.text();
+    assert.match(html,/<title>[^<]*Cyber Lab<\/title>/,path);
+    checkDocument(html,path);
+  }
+  checkContent(readFileSync(join(runtime,'_worker.js'),'utf8'),'packaged Worker');
+  for (const name of readdirSync(join(runtime,'assets'))) {
+    assert.match(name,/\.(?:css|js|woff2|png|txt)$/);
+    if (/\.(?:css|js|txt)$/.test(name)) checkContent(readFileSync(join(runtime,'assets',name),'utf8'),name);
+  }
+  for (const path of ['/experiment/history/worker-1.json','/experiment/remediation/trial.json',
+    '/data/worker-2.json','/index.html','/private-shell.html']) {
+    const res=await call(e,path);
+    assert.equal(res.status,303,path);
+    assert.equal(res.headers.get('Location'),'/verify');
+    assert.equal(await res.text(),'');
   }
 });
 
@@ -307,7 +368,7 @@ test('upgrades legacy events, verifies the displayed policy revision, and preser
   assert.equal(accepted.status,200);
   assert.equal(accepted.headers.get('X-Lab-Session-Seconds'),'3600');
   const html = await accepted.text();
-  for (const p of ['/','/agents','/validation','/retrieval']) assert.ok(html.includes('data-research-view="'+p+'"'));
+  assert.match(html,/data-portal-home/);
   assert.equal(select(e,"SELECT policy_revision FROM access_events WHERE event='accepted' ORDER BY id DESC")[0].policy_revision,n.policyRevision);
 });
 

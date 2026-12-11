@@ -1,8 +1,7 @@
-// The Pages package exposes only presentation assets. Research and policy documents live in the Worker.
+// Pages serves allowlisted presentation assets. The Worker returns the documents.
 const DOCUMENTS = /* PACK:DOCUMENTS */ null;
 const PUBLIC_POLICIES = new Set(/* PACK:POLICY_ROUTES */ null);
 const POLICY_REVISION = /* PACK:REVISION */ null;
-const TRACKS = new Set(['/agents', '/validation', '/retrieval']);
 const SCHEMA = /* PACK:SCHEMA */ null;
 const ASSET_URLS = /* PACK:ASSETS */ null;
 const HOST = 'lab.nicolasmgioanni.dev';
@@ -48,7 +47,6 @@ function response(body, status = 200, headers = {}) {
   } });
 }
 function redirect(location) { return response(null, 303, {Location: location}); }
-function gateFor(path) { return TRACKS.has(path) ? '/verify?view=' + path.slice(1) : '/verify'; }
 function documentResponse(html, method, headers) {
   return response(method === 'HEAD' ? null : html, 200, {'Content-Type': 'text/html; charset=utf-8', ...headers});
 }
@@ -295,7 +293,7 @@ async function serve(request, env, fetcher) {
   const read = method === 'GET' || method === 'HEAD';
   if (url.origin !== ORIGIN) {
     if (path.startsWith('/api/')) return response('Forbidden',403);
-    const destination = PUBLIC_POLICIES.has(path) || ACCOUNT_PAGES.has(path) ? path : gateFor(path);
+    const destination = PUBLIC_POLICIES.has(path) || ACCOUNT_PAGES.has(path) ? path : '/verify';
     return read ? redirect(ORIGIN + destination) : response('Forbidden',403);
   }
   const accountPost = ACCOUNT_POSTS.has(path);
@@ -333,7 +331,8 @@ async function serve(request, env, fetcher) {
     }
     if (path === '/exit' || PUBLIC_POLICIES.has(path)) return documentResponse(DOCUMENTS[path], method);
     if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
-    if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && !reviewRead) return redirect(gateFor(path));
+    if (path === '/verify' && url.searchParams.has('view')) return redirect('/verify');
+    if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && !reviewRead) return redirect('/verify');
   }
   const db = env.LAB_EVENTS;
   const requiresBotConfig = ['/login','/signup','/verify',VERIFY,ACCEPT,DECLINE].includes(path) || (accountPost && !logout);

@@ -5,8 +5,8 @@ from html import escape
 import json
 
 
-EFFECTIVE_DATE = "2026-12-10"
-DATE_LABEL = "December 10, 2026"
+EFFECTIVE_DATE = "2026-12-11"
+DATE_LABEL = "December 11, 2026"
 # The same document can be read inside an admitted visit, where provider-injected
 # decoder scripts do not run. Keep the published reporting link usable in both views.
 CONTACT = '<!--email_off--><a href="mailto:ngioanni@uw.edu">ngioanni@uw.edu</a><!--/email_off-->'
@@ -19,14 +19,14 @@ GH_PRIVACY = '<a href="https://docs.github.com/en/site-policy/privacy-policies/g
 GH_TERMS = '<a href="https://docs.github.com/en/site-policy/github-terms/github-terms-of-service">GitHub Terms of Service</a>'
 GH_AUP = '<a href="https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies">GitHub Acceptable Use Policies</a>'
 
-NOTICE_INTRO = "Nicolas Gioanni operates this independent security research site. Access to the research is monitored."
+NOTICE_INTRO = "Nicolas Gioanni operates Cyber Lab and monitors access to this site."
 NOTICE_SECTIONS = (
-    ("Permitted use", "You may read and cite the published work and reproduce documented experiments on systems you control. Testing the live lab or a connected service requires separate written authorization."),
+    ("Permitted use", "You may enter the portal, sign in to your approved account, or request access for yourself. Testing the live lab or a connected service requires separate written authorization."),
     ("Security monitoring", 'Cloudflare processes connection and browser signals before you accept. The lab logs the time, IP address, estimated country, route category, access decision, shortened browser user-agent and, on acceptance, the policy revision. Active lab logs have a seven-day retention policy. <a href="/privacy">Privacy Policy</a>'),
-    ("Browser session", 'An essential cookie connects this notice to the browser check for up to ten minutes. Accepting or declining clears it. Navigating inside the admitted page reuses that visit. Opening a fresh research page requires another check. A theme choice is saved in your browser. <a href="/cookies">Cookies &amp; Browser Storage</a>'),
-    ("Private dashboard", 'Reading the research does not require an account. If you separately request dashboard access, the lab records an account label and passkey registration. The operator reviews each request. The <a href="/privacy">Privacy Policy</a> explains what is stored and for how long.'),
+    ("Browser session", 'An essential cookie connects this notice to the browser check for up to ten minutes. Accepting or declining clears it. Refreshing the portal or opening it in a new tab starts a fresh check. A theme choice is saved in your browser. <a href="/cookies">Cookies &amp; Browser Storage</a>'),
+    ("Private dashboard", 'If you request dashboard access, the lab records your account label and passkey registration. The operator reviews each request. Signing in to the dashboard requires an approved passkey. The <a href="/privacy">Privacy Policy</a> explains what is stored and for how long.'),
 )
-NOTICE_DECLINE = "Select Decline to leave the research closed. You can read the policies independently."
+NOTICE_DECLINE = "Select Decline to leave the portal. You can read the policies independently."
 NOTICE_AGREEMENT = 'By selecting Accept and enter, you agree to the <a href="/terms">Terms &amp; Conditions</a> and acknowledge the <a href="/access-notice">Access Notice</a>.'
 
 
@@ -45,7 +45,7 @@ def notice_html(*, dialog=True):
 
 # The section bodies below are authored HTML. No request or visitor data enters this template.
 POLICIES = {
-    "/access-notice": ("Access Notice", "The notice presented before you enter the research lab.", ()),
+    "/access-notice": ("Access Notice", "The notice shown before you enter Cyber Lab.", ()),
     "/privacy": ("Privacy Policy", "What the lab records about a visit, who processes it, and how to make a privacy request.", (
         ("Who handles your data",
          "Nicolas Gioanni operates this independent lab and determines how its visitor and account records are used. This policy covers visits to the lab hostname, optional dashboard accounts, and messages you send about either. You can read the policies without an account or an admission check."),
@@ -60,8 +60,8 @@ POLICIES = {
         ("Hosting and browser verification",
          f"Cloudflare receives requests to this hostname, delivers pages, and processes security events. Turnstile begins checking browser and connection signals when you open the visitor verification, sign-in or access request page. This check starts before you accept the visitor notice or submit an account form. Cloudflare processes signals on behalf of the lab to protect this site and independently uses signals to improve its bot detection. Cloudflare describes its processing locations, safeguards, and privacy contacts in its own notices. {CF_PRIVACY} · {CF_TURNSTILE}"),
         ("Who can receive information",
-         "Cloudflare hosts the account database and serves the dashboard. The operator can inspect visitor and account records to review requests, maintain the service, diagnose failures and investigate misuse. The lab may disclose relevant information when required by law. The lab uses no advertising trackers and does not sell these records or publish them as research data.",
-         f"Following a research repository link takes you to GitHub. GitHub receives that request and applies its own account, device, and privacy practices. {GH_PRIVACY}"),
+         "Cloudflare hosts the account database and serves the dashboard. The operator can inspect visitor and account records to review requests, maintain the service, diagnose failures and investigate misuse. The lab may disclose relevant information when required by law. The lab uses no advertising trackers and does not sell these records or publish visitor or account records.",
+         f"GitHub hosts the source used to release this site. When you visit GitHub, including its linked policies, GitHub receives that request and applies its own privacy practices. {GH_PRIVACY}"),
         ("Retention and deletion",
          "The public admission log has a seven-day retention period. Volume limits may remove older entries sooner. Passkey verification challenges expire after five minutes. Private access locks after five minutes of inactivity across the signed-in profile’s private lab tabs. Signing in with your passkey starts a new session. Each session also expires one hour after sign-in and can end earlier through sign-out or loss of approval.",
          "A pending account request expires after 14 days. An approved registration stays on file while access is active. Denied and revoked registrations become eligible for deletion 14 days after the decision. Account status history becomes eligible for deletion after 30 days. Entries identifying the owner who reviewed a request become eligible after 90 days. The owner assignment remains until it changes or its registration is removed. Expiry prevents use immediately. An expired record may remain in the database until the next cleanup.",
@@ -76,7 +76,7 @@ POLICIES = {
          "After a successful browser check, the lab sets a temporary, host-only session cookie. It connects the pending notice with the request that accepts or declines it. The browser sends it only over HTTPS and page scripts cannot read it. The matching pending notice expires on the server after ten minutes.",
          "When you accept or decline, the lab asks the browser to clear the cookie. If you leave without choosing, the browser may retain it according to its session settings. Once the pending notice expires, that cookie cannot complete it."),
         ("Navigation during an admitted visit",
-         "The current document holds the admitted research in memory. You can move between its research views or read a policy and return without making another admission request. Reloading a research page, opening it in a new tab, or restoring a document after leaving requires a fresh check. The lab does not store an admission ticket in browser local storage."),
+         "The current document holds the admitted portal in memory. You can read a policy and return within that document. Refreshing the portal, opening it in a new tab, or restoring the document after leaving starts a fresh check. The lab does not store an admission ticket in browser local storage."),
         ("Theme preference",
          "Choosing System, Light, My mode, or Dark saves a preference in this lab hostname's local storage when your browser permits it. System follows your device setting. You can change your selection at any time or clear site data to remove it. The lab uses this value only to display your chosen theme."),
         ("Dashboard sign-in and passkeys",
@@ -86,31 +86,31 @@ POLICIES = {
         ("Cloudflare protection",
          f"Cloudflare may use security cookies or browser signals to distinguish legitimate requests from automated abuse. Which cookies appear depends on the protection Cloudflare applies to a request. Its documentation identifies their purposes and lifetimes. {CF_COOKIES} · {CF_TURNSTILE}"),
         ("Your browser controls",
-         'You can inspect or clear the lab’s cookies, preferences and IndexedDB in your browser’s site-data settings. Blocking first-party cookies or the browser verification script can prevent research admission. You can still open the <a href="/access-notice">Access Notice</a> and other policy documents directly. The <a href="/privacy">Privacy Policy</a> explains what is recorded on the server.'),
+         'You can inspect or clear the lab’s cookies, preferences and IndexedDB in your browser’s site-data settings. Blocking first-party cookies or the browser verification script can prevent portal entry. You can still open the <a href="/access-notice">Access Notice</a> and other policy documents directly. The <a href="/privacy">Privacy Policy</a> explains what is recorded on the server.'),
     )),
-    "/terms": ("Terms & Conditions", "The conditions for reading, citing, and reproducing the lab’s published work.", (
+    "/terms": ("Terms & Conditions", "Conditions for visiting Cyber Lab, requesting an account, and using private pages.", (
         ("Operator and agreement",
-         'Nicolas Gioanni publishes this independent research portfolio in a personal capacity. Selecting Accept and enter records agreement to these Terms and acknowledgement of the <a href="/access-notice">Access Notice</a> for that research visit. Dashboard sign-up separately asks you to agree to the Terms and acknowledge the Access Notice. A completed registration records the displayed revision. If you do not agree, decline the notice or leave the sign-up form. Public policy pages remain available to read.'),
-        ("Permission to use the research",
-         "You may read the research, link to it, cite findings accurately, and reproduce documented experiments using appropriately licensed materials on systems you control or have permission to use. When citing a result, identify the study, its version or date, and its experimental scope. Identify your own modifications and measurements separately.",
+         'Nicolas Gioanni operates Cyber Lab in a personal capacity. Selecting Accept and enter records agreement to these Terms and acknowledgement of the <a href="/access-notice">Access Notice</a> for that visit. Dashboard sign-up separately asks you to agree to the Terms and acknowledge the Access Notice. A completed registration records the displayed revision. If you do not agree, decline the notice or leave the sign-up form. Public policy pages remain available to read.'),
+        ("Site materials and licenses",
+         "You may read and link to the public pages. Preserve applicable attribution and license notices when reusing licensed site materials.",
          "Respect the license attached to each item you reuse. The portfolio-derived interface carries an MIT license and the bundled Space Grotesk font carries the SIL Open Font License. The respective notices govern those materials. Other site content remains subject to its own notices and applicable law. " +
          '<a href="/assets/portfolio-LICENSE.txt">Interface license</a> · <a href="/assets/OFL.txt">Font license</a>'),
         ("Conditions of access",
-         'Access permits reading the published material. Testing a live endpoint, interfering with availability, evading admission controls, or seeking nonpublic information requires separate, express written authorization covering the intended activity. The operator may refuse, suspend, or revoke access to protect the service or respond to misuse. <a href="/security">Security &amp; Responsible Disclosure</a>'),
+         'Visitors may use the public portal. Approved account holders may use the private pages assigned to their accounts. Testing a live endpoint, interfering with availability, evading admission controls, or seeking nonpublic information requires separate, express written authorization covering the intended activity. The operator may refuse, suspend, or revoke access to protect the service or respond to misuse. <a href="/security">Security &amp; Responsible Disclosure</a>'),
         ("Requesting dashboard access",
          "You may register a passkey and request access for yourself. Keep control of the credential and provide information sufficient for the operator to review your request. The operator decides individually whether to approve, decline or revoke access. Approval permits use of the features offered to your account. It grants no authority to test the live lab, access another account or share access with someone else.",
-         f"The initial dashboard is an account workspace. It offers no scanner, command execution or model invocation. To report a lost credential or withdraw your request, contact {CONTACT}."),
-        ("Evidence, accuracy and reliance",
-         "A finding applies to the fixture, tool version, and procedure documented in its study. Validate any result in your own authorized environment before relying on it in a security decision. Research plans may change. No page certifies a product, promises a security outcome, or represents a government, university, employer, or service provider."),
+         f"To report a lost credential or withdraw your request, contact {CONTACT}."),
+        ("Independence",
+         "The operator speaks in a personal capacity. A reference to a provider identifies its role or links to its terms. It does not imply an endorsement, affiliation, or security certification."),
         ("Availability and liability",
-         "The operator provides the site and research as available and may revise or withdraw material. To the extent permitted by applicable law, the operator disclaims warranties of fitness for a particular purpose and excludes liability for indirect or consequential losses arising from use of the research. Mandatory rights, remedies, and liabilities remain in effect."),
+         "The operator provides the site as available and may revise or withdraw material. To the extent permitted by applicable law, the operator disclaims warranties of fitness for a particular purpose and excludes liability for indirect or consequential losses arising from use of this site. Mandatory rights, remedies, and liabilities remain in effect."),
         ("External services and changes",
-         f"GitHub hosts the public research repository. Activity on GitHub is subject to its own terms and acceptable-use rules. {GH_TERMS} · {GH_AUP}",
+         f"GitHub hosts the site source. Activity on GitHub is subject to its own terms and acceptable-use rules. {GH_TERMS} · {GH_AUP}",
          f"The effective date identifies this edition. The admission dialog presents the terms in force when you enter, and a change during a pending admission requires review of the updated notice. For questions about permissions, attribution, or a correction, email {CONTACT}."),
     )),
     "/security": ("Security & Responsible Disclosure", "Permitted activity on the live lab and how to report an issue privately.", (
         ("Authorized activity",
-         "The public lab is a place to read security research. You may browse normally, examine published source, and reproduce documented work on infrastructure you own or have permission to use. A public link, a published method, or an admission decision grants no authority to test someone else's system."),
+         "You may enter the portal, read its policies, request your own account and use the pages approved for that account. Permission to browse or sign in does not authorize testing a live service."),
         ("Permission for live testing",
          f"Active testing of the lab or related services requires written permission from the relevant owner before testing begins. A request should identify the intended system, purpose, proposed activity, and time window. Only the expressly approved scope is authorized. Contact {CONTACT}.",
          "Attempts to defeat access controls, disrupt service, collect other visitors’ information, or obtain nonpublic data are prohibited. Cloudflare, GitHub, and other independently operated services set their own testing rules."),
@@ -122,20 +122,15 @@ POLICIES = {
          f"Send the affected public URL, approximate time and time zone, what you expected, and what you observed. Omit credentials, cookie values, personal information, and unredacted logs. Use email rather than public issues for a security report. Send reports to {CONTACT}.",
          "The operator may follow up privately for clarification. Coordinate publication of sensitive details while the operator investigates. Reporting an issue does not grant permission for additional testing or create an entitlement to payment."),
         ("Service protection",
-         'The operator may limit or revoke access and investigate records reasonably related to suspected abuse. The <a href="/privacy">Privacy Policy</a> describes the information available for that purpose. For an error in research data or interpretation, use the correction process in <a href="/ai-disclosure">AI Disclosure &amp; Research Integrity</a>.'),
+         'The operator may limit or revoke access and investigate records reasonably related to suspected abuse. The <a href="/privacy">Privacy Policy</a> describes the information available for that purpose. To request a correction to published information, see the <a href="/ai-disclosure">AI Disclosure</a>.'),
     )),
-    "/ai-disclosure": ("AI Disclosure & Research Integrity", "How AI assistance, measured results, and planned research are identified.", (
-        ("AI assistance in producing the site",
-         "AI coding and writing tools assisted with the lab's implementation and editorial drafting. Nicolas Gioanni is responsible for the material published here and for decisions about corrections. AI-generated text can introduce errors in code, descriptions, and citations. The published method and run records are the basis for evaluating a measured claim."),
-        ("Visitor information and models",
-         "The research site and dashboard have no model prompt input. Neither sends visitor telemetry, account labels, credentials or review decisions to a model provider. The owner reviews dashboard applications personally. Cloudflare processes browser signals for security as described in the privacy notice. " +
-         '<a href="/privacy">Privacy Policy</a>'),
-        ("How to read a published measurement",
-         "A measured result identifies the test inputs, tool and version, expected observations, actual outputs, and linked records. Compare the count in each named test case with its expectation. A count of matching observations describes that experiment and cannot establish a general detection rate.",
-         'The published remediation trial identifies the model, assigned CVE, dependency fixture and submitted patch. A separate worker measured the target advisory and ran the behavior tests before and after the change. The result describes one trial. <a href="/agents">Agents study</a>'),
-        ("Planned work and corrections",
-         "A track labeled Planned describes a research question. It carries no measured result until a study and its evidence have been published.",
-         f"If a claim and its supporting record differ, send the study title, the record or version you consulted, the disputed claim, and your reasoning to {CONTACT}. When the lab makes a material correction, it will identify the affected finding and explain what changed so readers can distinguish it from the original publication."),
+    "/ai-disclosure": ("AI Disclosure", "How AI assisted production of this site and how to request a correction.", (
+        ("How AI was used",
+         "AI tools assisted with coding and drafting site text. Nicolas Gioanni is responsible for the published site and reviews reported errors."),
+        ("Visitor information",
+         'The site does not send visitor telemetry, account labels, passkey responses or review decisions to a model provider. The operator reviews access requests personally. Cloudflare processes browser signals as described in the <a href="/privacy">Privacy Policy</a>.'),
+        ("Corrections",
+         f"To report an error in the site text, identify the page, the statement in question, and the reason for the correction. The operator reviews reports and updates confirmed errors. Send corrections to {CONTACT}."),
     )),
 }
 

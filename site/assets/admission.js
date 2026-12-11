@@ -9,11 +9,8 @@
   const retry = byId('verification-retry');
   const accept = byId('accept-entry');
   const encoder = new TextEncoder();
-  const researchPaths = ['/', '/agents', '/validation', '/retrieval'];
   const policyPaths = ['/access-notice', '/privacy', '/cookies', '/terms', '/security', '/ai-disclosure'];
   const revision = document.body.dataset.policyRevision;
-  const requested = '/' + (new URL(location.href).searchParams.get('view') || '');
-  const initialPath = researchPaths.includes(requested) ? requested : '/';
   let phase = 'checking';
   let pageKey;
   let publicKey;
@@ -22,14 +19,10 @@
   let widget;
   let timer;
   let sessionDeadline = 0;
-  let lastResearchPath = initialPath;
   let disposeNavigation;
 
-  function gateUrl(path = initialPath, hash = location.hash) {
-    const route = researchPaths.includes(path) ? path : '/';
-    const query = route === '/' ? '' : '?view=' + route.slice(1);
-    return '/verify' + query + (route === '/validation' && hash === '#study' ? hash : '');
-  }
+  // Redirects can inherit the original URL fragment. The verification page has no deep links.
+  if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
 
   function discard() {
     phase = 'leaving';
@@ -45,8 +38,7 @@
     const path = location.pathname;
     discard();
     // An expired reader on a policy may finish reading its public, standalone document.
-    const researchPath = researchPaths.includes(path) ? path : lastResearchPath;
-    const destination = policyPaths.includes(path) ? path + location.hash : gateUrl(researchPath);
+    const destination = policyPaths.includes(path) ? path + location.hash : '/verify';
     if (destination === location.pathname + location.search + location.hash) location.reload();
     else location.replace(destination);
   }
@@ -173,12 +165,7 @@
     }
   }
 
-  function attachNavigation(main) {
-    // Keep only the current view in the DOM. The other admitted views live in this
-    // document's memory; nothing containing research or admission is written to history.
-    const views = new Map(Array.from(main.querySelectorAll('[data-research-view]'),
-      element => [element.dataset.researchView, element]));
-    if (!researchPaths.every(path => views.has(path))) throw Error('Incomplete research document');
+  function attachNavigation(main, home, homeTitle, homeDescription) {
     const listeners = new AbortController();
     const signal = listeners.signal;
     let request;
@@ -195,12 +182,12 @@
       request?.abort();
       request = null;
       const path = url.pathname;
-      const view = views.get(path);
+      const isHome = path === '/';
       let nodes, title, description;
-      if (view) {
-        nodes = [view];
-        title = view.dataset.title || ((path === '/' ? 'Home' : path[1].toUpperCase() + path.slice(2)) + ' · Research Lab');
-        description = view.querySelector('.page-description, h1 + p')?.textContent;
+      if (isHome) {
+        nodes = [home];
+        title = homeTitle;
+        description = homeDescription;
       } else if (policyPaths.includes(path)) {
         if (path !== currentPath) {
           request = new AbortController();
@@ -212,7 +199,7 @@
             if (!result.ok || !result.headers.get('Content-Type')?.startsWith('text/html')) throw Error();
             const policy = new DOMParser().parseFromString(await result.text(), 'text/html');
             const policyMain = policy.querySelector('main');
-            if (!policyMain?.querySelector('h1') || policy.querySelector('#visitor-dialog, [data-research-view]')) throw Error();
+            if (!policyMain?.querySelector('article.legal-document') || !policyMain.querySelector('h1')) throw Error();
             nodes = Array.from(policyMain.children);
             title = policy.title;
             description = policy.querySelector('meta[name="description"]')?.content;
@@ -240,13 +227,9 @@
         entry = history.state?.labEntry ?? 0;
       }
       currentPath = path;
-      if (view) {
-        lastResearchPath = path;
-        view.hidden = false;
-      }
       if (nodes && previousPath !== path) main.replaceChildren(...nodes);
-      document.body.classList.toggle('policy-page', !view);
-      document.body.classList.toggle('workspace-page', Boolean(view));
+      document.body.classList.toggle('policy-page', !isHome);
+      document.body.classList.toggle('portal-page', isHome);
       if (title) document.title = title;
       const meta = document.querySelector('meta[name="description"]');
       if (meta && description) meta.content = description;
@@ -269,18 +252,16 @@
       if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
       const url = new URL(link.href);
       if (url.origin !== location.origin || url.search ||
-          !(views.has(url.pathname) || policyPaths.includes(url.pathname))) return;
+          (url.pathname !== '/' && !policyPaths.includes(url.pathname))) return;
       event.preventDefault();
       navigate(url, url.href === location.href ? 'replace' : 'push');
     }, {signal});
     window.addEventListener('popstate', () => navigate(new URL(location.href), 'pop'), {signal});
-    const hash = initialPath === '/validation' && location.hash === '#study' ? '#study' : '';
-    navigate(new URL(initialPath + hash, location.origin), 'replace');
+    navigate(new URL('/', location.origin), 'replace');
     return () => {
       serial++;
       listeners.abort();
       request?.abort();
-      views.clear();
       scrollPositions.clear();
     };
   }
@@ -307,7 +288,8 @@
       if (phase !== 'accepting') return;
       const page = new DOMParser().parseFromString(html, 'text/html');
       const main = page.querySelector('main');
-      if (!researchPaths.every(path => main?.querySelector(`[data-research-view="${path}"]`))) throw Error();
+      const home = main?.firstElementChild;
+      if (!home?.matches('[data-portal-home]') || main.childElementCount !== 1) throw Error();
       const seconds = Number(result.headers.get('X-Lab-Session-Seconds') || 3600);
       if (!Number.isFinite(seconds) || seconds <= 0) throw Error();
       sessionDeadline = startTime + Math.min(seconds, 3600) * 1000;
@@ -319,7 +301,7 @@
       const description = page.querySelector('meta[name="description"]');
       if (description) document.querySelector('meta[name="description"]').content = description.content;
       document.body.replaceWith(document.adoptNode(page.body));
-      disposeNavigation = attachNavigation(main);
+      disposeNavigation = attachNavigation(main, home, page.title, description?.content);
       document.dispatchEvent(new Event('lab:admitted'));
       timer = setTimeout(restart, Math.max(0, sessionDeadline - Date.now()));
     } catch {
