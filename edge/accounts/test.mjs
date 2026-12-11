@@ -125,6 +125,25 @@ test('verified registration is pending; only an approved passkey can open a sess
   assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id));
 });
 
+test('login and signup advertise the stored passkey deadline and an independent server clock',async () => {
+  const h = harness();
+  for (const kind of ['login','register']) {
+    const before = Date.now();
+    const start = await h.start(kind);
+    assert.equal(start.status,200);
+    const row = h.db.engine.prepare('SELECT expires_at FROM account_challenges WHERE challenge=?').get(start.body.challenge);
+    const serverTime = Number(start.headers.get('X-Lab-Server-Time'));
+    const expiresAt = Number(start.headers.get('X-Lab-Challenge-Expires-At'));
+    assert.ok(serverTime >= before && serverTime <= Date.now());
+    assert.equal(expiresAt,row.expires_at * 1000);
+    assert.ok(expiresAt > serverTime && expiresAt - serverTime <= 300000);
+  }
+  h.env.TURNSTILE_SECRET_KEY = '';
+  const unavailable = await h.start('login');
+  assert.equal(unavailable.status,503);
+  assert.equal(unavailable.headers.get('Retry-After'),'10');
+});
+
 test('cookie and policy are bound to one challenge; stale, expired, duplicated or foreign checks fail closed',async () => {
   const h = harness(), auth = authenticator();
   assert.equal((await h.start('register',{policyRevision:'older'})).status,409);
@@ -138,7 +157,9 @@ test('cookie and policy are bound to one challenge; stale, expired, duplicated o
   assert.equal((await h.post('register/verify',{credential},start.cookie,revision,{'Sec-Fetch-Site':'same-site'})).status,403);
   assert.equal((await h.post('register/verify',{credential},start.cookie,'updated')).status,409);
   assert.equal((await h.post('register/verify',{credential},start.cookie)).status,403);
-  assert.equal((await h.start('register',{token:duplicate})).status,429);
+  const limited = await h.start('register',{token:duplicate});
+  assert.equal(limited.status,429);
+  assert.equal(limited.headers.get('Retry-After'),'10');
   const credential2 = auth.register(other.body);
   const attempts = await Promise.all([1,2].map(() => h.post('register/verify',{credential:credential2},other.cookie)));
   assert.deepEqual(attempts.map(r=>r.status).sort(),[201,403]);

@@ -1,7 +1,9 @@
 <fieldset id="request-fields" class="account-fields">
   <legend class="account-legend">Access request</legend>
+  <p class="account-hint" id="request-handoff">After creating your passkey, save the request ID and send it privately to the owner through your established contact channel. Pending requests expire after 14 days. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
   <label for="request-label">Request label</label>
-  <p class="account-hint" id="request-label-hint">Choose an alias the lab owner can recognize. This label is unverified.</p>
-  <input type="text" id="request-label" name="label" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="2" maxlength="128" required aria-describedby="request-label-hint">
+  <p class="account-hint" id="request-label-hint">Choose an alias the owner will recognize. Use 2–64 characters and start with a letter or number. You may also use spaces, periods, underscores, apostrophes and hyphens.</p>
+  <input type="text" id="request-label" name="label" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" required aria-describedby="request-label-hint request-label-feedback">
+  <p class="account-feedback" id="request-label-feedback" role="status"></p>
   <label class="account-agreement"><input type="checkbox" id="request-terms" autocomplete="off" required><span>I agree to the <a href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Conditions</a> and acknowledge the <a href="/access-notice" target="_blank" rel="noopener noreferrer">Access Notice</a>.</span></label>
 </fieldset>

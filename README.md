@@ -30,7 +30,7 @@ Build the portal with Python 3.9 or newer and run its packaged admission and int
 ```sh
 python3 build.py
 python3 edge/package.py
-node --test edge/test.mjs edge/private-ui.test.mjs
+node --test edge/test.mjs edge/*.test.mjs
 ```
 
 To verify the passkey implementation and rebuild its bundled dependencies, run the following commands from the repository root.

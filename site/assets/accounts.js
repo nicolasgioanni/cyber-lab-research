@@ -20,9 +20,15 @@
   const passkeyLabel = register ? 'Create passkey' : 'Use passkey';
   let token;
   let options;
+  let passkeyDeadline;
+  let passkeyTimer;
+  let passkeyPrompt;
   let widget;
   let phase = 'checking';
   let timer;
+  let retryAt = 0;
+  let retryTimer;
+  const retryLabel = retry.textContent;
 
   const agreement = byId('request-terms');
   if (agreement) agreement.checked = false;
@@ -32,10 +38,11 @@
   });
   window.addEventListener('pagehide', () => {
     phase = 'leaving';
+    clearTimeout(retryTimer);
     document.body.hidden = true;
     lifetime.abort();
     clearWidget();
-    options = undefined;
+    clearPasskey();
     if (register) {
       form.reset();
       byId('request-id').value = '';
@@ -49,17 +56,62 @@
     token = undefined;
   }
 
+  function clearPasskey() {
+    clearTimeout(passkeyTimer);
+    passkeyPrompt?.abort();
+    passkeyPrompt = undefined;
+    passkeyDeadline = undefined;
+    options = undefined;
+  }
+
+  function retryDelay(result) {
+    const value = (result.headers.get('Retry-After') || '').trim();
+    if (/^\d+$/.test(value)) {
+      const milliseconds = Number(value) * 1000;
+      if (Number.isSafeInteger(milliseconds)) return milliseconds;
+    } else if (/^[A-Za-z]+[, ]/.test(value)) {
+      const deadline = Date.parse(value);
+      const serverTime = Date.parse(result.headers.get('Date'));
+      if (Number.isFinite(deadline)) {
+        return Math.max(0, deadline - (Number.isFinite(serverTime) ? serverTime : Date.now()));
+      }
+    }
+    return 10000;
+  }
+
+  function refreshRetry() {
+    if (!retryAt || phase !== 'failed') return;
+    clearTimeout(retryTimer);
+    const remaining = retryAt - Date.now();
+    if (remaining > 0) {
+      const seconds = Math.ceil(remaining / 1000);
+      retry.disabled = true;
+      retry.textContent = `${retryLabel} (${seconds}s)`;
+      // Keep the live status quiet between the initial notice and the end of the wait.
+      retryTimer = setTimeout(refreshRetry, remaining - (seconds - 1) * 1000);
+      return;
+    }
+    retryAt = 0;
+    retry.disabled = false;
+    retry.textContent = retryLabel;
+    status.textContent = 'You can restart the browser check now.';
+  }
+
   function fail(message) {
     if (phase === 'failed' || phase === 'complete' || phase === 'leaving') return;
     phase = 'failed';
     clearWidget();
-    options = undefined;
+    clearPasskey();
     if (fields) fields.disabled = false;
     primary.hidden = true;
     primary.disabled = true;
     status.textContent = message;
     retry.hidden = false;
-    retry.focus({preventScroll: true});
+    refreshRetry();
+    if (retry.disabled) {
+      status.tabIndex = -1;
+      status.focus({preventScroll: true});
+    } else retry.focus({preventScroll: true});
   }
 
   function showWidget() {
@@ -89,6 +141,11 @@
   }
 
   function start() {
+    if (retryAt > Date.now()) return;
+    clearTimeout(retryTimer);
+    retryAt = 0;
+    retry.disabled = false;
+    retry.textContent = retryLabel;
     clearWidget();
     phase = 'checking';
     primary.hidden = false;
@@ -118,8 +175,28 @@
     byId('receipt-title').focus();
   }
 
+  function validateRequestLabel() {
+    const label = byId('request-label');
+    const value = label.value.trim();
+    let message = '';
+    if (label.value && !/^[\p{L}\p{N}][\p{L}\p{N} ._'’-]{1,63}$/u.test(value)) {
+      const length = Array.from(value).length;
+      message = length < 2 || length > 64
+        ? 'Use 2–64 characters for your request label.'
+        : 'Start with a letter or number and use only the characters listed above.';
+    }
+    label.setCustomValidity(message);
+    label.setAttribute('aria-invalid', String(Boolean(message)));
+    const feedback = byId('request-label-feedback');
+    if (feedback.textContent !== message) feedback.textContent = message;
+  }
+
   if (register) {
-    byId('request-label').addEventListener('input', event => event.target.setCustomValidity(''));
+    const label = byId('request-label');
+    label.addEventListener('input', event => {
+      if (!event.isComposing) validateRequestLabel();
+    });
+    label.addEventListener('compositionend', validateRequestLabel);
     byId('copy-request').addEventListener('click', async () => {
       const input = byId('request-id');
       try {
@@ -136,7 +213,15 @@
   async function checkResponse(result) {
     if (result.ok) return;
     let message = 'The account service could not complete this request. Try again.';
-    if (result.status === 429) message = 'Too many requests. Wait a moment before restarting.';
+    if (result.status === 429 || result.status === 503) {
+      const wait = retryDelay(result);
+      retryAt = wait > 0 ? Date.now() + wait : 0;
+      const seconds = Math.ceil(wait / 1000);
+      message = result.status === 429 ? 'Too many requests.' : 'The account service is temporarily unavailable.';
+      message += seconds > 0
+        ? ` You can restart in ${seconds} second${seconds === 1 ? '' : 's'}.`
+        : ' You can restart the browser check now.';
+    }
     if (result.status === 401 || result.status === 403) {
       message = register ? 'The server could not verify this request. Start a fresh check.' :
         'Sign-in was not approved. Check that you used the passkey for an approved account.';
@@ -150,19 +235,32 @@
       }
       message = 'The request changed or expired. Start a fresh check to continue.';
     }
-    if (result.status === 503) message = 'The account service is temporarily unavailable. Try again shortly.';
     throw new Error(message);
   }
 
+  function checkPasskeyDeadline() {
+    if (phase !== 'prepared' && phase !== 'prompting') return false;
+    // The wall clock includes sleep. The monotonic clock covers backward clock changes.
+    const left = Math.min(passkeyDeadline.wall - Date.now(), passkeyDeadline.tick - performance.now());
+    if (left <= 0) {
+      retry.textContent = register ? 'Restart access request' : 'Restart sign-in';
+      fail('Your passkey request expired. Restart to get a fresh browser check.');
+      return false;
+    }
+    clearTimeout(passkeyTimer);
+    passkeyTimer = setTimeout(checkPasskeyDeadline, Math.ceil(left));
+    return true;
+  }
+
+  window.addEventListener('focus', checkPasskeyDeadline);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkPasskeyDeadline();
+  });
+
   async function prepare() {
     if (register) {
-      if (!agreement.reportValidity()) return;
-      const label = byId('request-label');
-      if (!/^[\p{L}\p{N}][\p{L}\p{N} ._'’\-]{1,63}$/u.test(label.value.trim())) {
-        label.setCustomValidity('Start with a letter or number. Use 2–64 letters, numbers, spaces, periods, underscores, apostrophes or hyphens.');
-        label.reportValidity();
-        return;
-      }
+      validateRequestLabel();
+      if (!byId('request-label').reportValidity() || !agreement.reportValidity()) return;
     }
     phase = 'requesting';
     primary.disabled = true;
@@ -176,13 +274,24 @@
     widgetHost.hidden = true;
     status.textContent = 'Preparing your passkey request…';
     if (!register) payload.publicKey = await window.labBrowserSession.createLoginKey();
+    const started = {wall: Date.now(), tick: performance.now()};
     const result = await post('/api/accounts/' + action + '/options', payload);
     await checkResponse(result);
     const raw = await result.json();
     if (phase !== 'requesting') return;
+    // Relative server time avoids relying on the visitor's clock being set correctly.
+    // Start before the POST so travel and parsing time never extend the server deadline.
+    const expiresAt = Number(result.headers.get('X-Lab-Challenge-Expires-At'));
+    const serverTime = Number(result.headers.get('X-Lab-Server-Time'));
+    if (!Number.isSafeInteger(expiresAt) || !Number.isSafeInteger(serverTime) || serverTime <= 0 || expiresAt <= 0) {
+      throw Error('The passkey request deadline was unavailable. Start a fresh check.');
+    }
+    const duration = expiresAt - serverTime;
+    passkeyDeadline = {wall: started.wall + duration, tick: started.tick + duration};
     options = register ? PublicKeyCredential.parseCreationOptionsFromJSON(raw) :
       PublicKeyCredential.parseRequestOptionsFromJSON(raw);
     phase = 'prepared';
+    if (!checkPasskeyDeadline()) return;
     primary.textContent = passkeyLabel;
     primary.disabled = false;
     status.textContent = 'Continue with your device or password manager.';
@@ -190,14 +299,25 @@
   }
 
   async function finish() {
-    phase = 'verifying';
+    if (!checkPasskeyDeadline()) return;
+    phase = 'prompting';
     primary.disabled = true;
     status.textContent = 'Waiting for your passkey…';
     // Open the browser ceremony directly from this second click, including in Safari.
-    const ceremony = {publicKey: options, signal: lifetime.signal};
-    const credential = await (register ? navigator.credentials.create(ceremony) : navigator.credentials.get(ceremony));
-    if (phase !== 'verifying') return;
-    options = undefined;
+    const prompt = new AbortController();
+    passkeyPrompt = prompt;
+    const ceremony = {publicKey: options, signal: prompt.signal};
+    let credential;
+    try {
+      credential = await (register ? navigator.credentials.create(ceremony) : navigator.credentials.get(ceremony));
+    } catch (error) {
+      if (prompt.signal.aborted || !checkPasskeyDeadline()) return;
+      throw error;
+    }
+    if (prompt.signal.aborted || !checkPasskeyDeadline()) return;
+    passkeyPrompt = undefined;
+    clearPasskey();
+    phase = 'verifying';
     if (!credential) throw new DOMException('Passkey unavailable', 'NotAllowedError');
     const result = await post('/api/accounts/' + action + '/verify', {credential: credential.toJSON()});
     await checkResponse(result);
@@ -230,6 +350,8 @@
     }
   });
   retry.addEventListener('click', start);
+  window.addEventListener('focus', refreshRetry);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRetry(); });
   if (!window.isSecureContext || !navigator.credentials || !window.PublicKeyCredential?.prototype.toJSON ||
       !(register ? PublicKeyCredential.parseCreationOptionsFromJSON : PublicKeyCredential.parseRequestOptionsFromJSON)) {
     primary.hidden = true;

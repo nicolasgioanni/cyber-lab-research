@@ -116,8 +116,9 @@ POLICIES = {
          "Attempts to defeat access controls, disrupt service, collect other visitors’ information, or obtain nonpublic data are prohibited. Cloudflare, GitHub, and other independently operated services set their own testing rules."),
         ("If you encounter a problem",
          "Stop once you have enough information to report what you observed during ordinary use. If information belonging to someone else appears, avoid opening further records, retaining copies, or sharing it. A private description of the circumstances is enough for an initial report."),
-        ("Account security",
-         f"Protect the device or manager that holds your passkey. Sign out when using a shared browser. If a credential is lost or someone else may have used it, contact {CONTACT} privately so the operator can revoke access and review a new registration. Include only the request reference and information needed to identify your account."),
+        ("Account and passkey help",
+         f"If your passkey is lost or someone else may have used it, contact {CONTACT} privately. You can also use this address for help with a pending request or a missing request ID. Include the request ID if available. Keep PINs, passkey data and recovery codes private.",
+         "The ID helps the operator find the request. The operator confirms your identity separately before acting on it and can revoke the old registration and review a new passkey. Keep control of the device or manager that holds your passkey and sign out on shared browsers."),
         ("Private reporting channel",
          f"Send the affected public URL, approximate time and time zone, what you expected, and what you observed. Omit credentials, cookie values, personal information, and unredacted logs. Use email rather than public issues for a security report. Send reports to {CONTACT}.",
          "The operator may follow up privately for clarification. Coordinate publication of sensitive details while the operator investigates. Reporting an issue does not grant permission for additional testing or create an entitlement to payment."),
@@ -147,7 +148,8 @@ def build_policies():
             blocks = []
             for heading, *paragraphs in sections:
                 copy = "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
-                blocks.append(f"<section><h2>{escape(heading)}</h2>{copy}</section>")
+                anchor = ' id="account-recovery"' if path == "/security" and heading == "Account and passkey help" else ""
+                blocks.append(f"<section><h2{anchor}>{escape(heading)}</h2>{copy}</section>")
             body = "\n".join(blocks)
         pages[path] = f'''<div class="page-container page-container--legal">
   <div class="motion-reveal motion-reveal--delay-none page-intro page-intro--panel">
