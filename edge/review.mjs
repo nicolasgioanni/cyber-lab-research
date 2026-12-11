@@ -4,8 +4,8 @@ const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 const FRESH_OWNER_SIGN_IN = 's.authenticated_at > unixepoch()-600';
 const OWNER_SESSION = `SELECT ${FRESH_OWNER_SIGN_IN} AS fresh FROM account_owner o
   JOIN account_requests r ON r.id=o.account_id AND r.status='active'
-  JOIN account_sessions s ON s.account_id=r.id
-  WHERE o.singleton=1 AND o.account_id=? AND s.digest=? AND s.expires_at>unixepoch()`;
+  JOIN active_browser_sessions s ON s.account_id=r.id
+  WHERE o.singleton=1 AND o.account_id=? AND s.digest=?`;
 const DECISIONS = new Map([['approve',['pending','active']], ['deny',['pending','denied']],
   ['revoke',['active','revoked']]]);
 function reviewJson(data, status = 200) {
@@ -43,30 +43,56 @@ function reviewInput(request, bytes, maxBytes) {
   } catch { return null; }
 }
 
+function sessionEnded() {
+  return reviewJson({error:'Sign in to continue.'},401);
+}
+
+async function registerActivity(request,db,binding,body) {
+  if (body.length > 256 || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '') ||
+      !/^\s*\{\s*\}\s*$/.test(new TextDecoder().decode(body))) return reviewJson({error:'Invalid activity request.'},400);
+  // The signature has won single-use consumption. Check both deadlines again
+  // at the write itself, so a late activity cannot revive a locked session.
+  const values = [binding.sessionDigest,binding.keyId];
+  const update = await db.prepare(`INSERT INTO account_session_activity(session_digest,last_active_at)
+    SELECT digest,unixepoch() FROM active_browser_sessions WHERE digest=? AND key_id=?
+    ON CONFLICT(session_digest) DO UPDATE SET last_active_at=max(last_active_at,excluded.last_active_at)`)
+    .bind(...values).run();
+  if (!update.meta.changes) return sessionEnded();
+  const state = await db.prepare('SELECT remaining FROM active_browser_sessions WHERE digest=? AND key_id=?')
+    .bind(...values).first();
+  return state ? response(null,204,{'X-Lab-Idle-Remaining':String(state.remaining)}) : sessionEnded();
+}
+
 async function privateRoute(request,env,path) {
   const doc = path === '/dashboard' || path === '/review';
+  const bareDocument = doc && !request.headers.has('X-Lab-Nonce') && !request.headers.has('X-Lab-Signature');
   const principal = await LabAccounts.lookupSessionBinding(request,env);
   if (!principal) {
-    if (!doc && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
-    return doc ? redirect('/login') : reviewJson({error:'Sign in to continue.'},401);
+    if (!doc && path !== SESSION_ACTIVITY && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
+    return bareDocument ? redirect(path === '/review' ? '/login#review' : '/login') : sessionEnded();
   }
   const db = env.LAB_EVENTS;
-  if (doc && request.method === 'GET' && !request.headers.has('X-Lab-Nonce') && !request.headers.has('X-Lab-Signature')) {
+  if (bareDocument && request.method === 'GET') {
     return documentResponse(DOCUMENTS['/private-shell'],request.method,{'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature'});
   }
   const verifiedBody = await LabAccounts.consumeSessionProof(request,db,principal);
   if (!verifiedBody) {
-    if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
+    if (path !== SESSION_ACTIVITY && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return reviewJson({error:'Confirm this browser session to continue.'},401);
   }
-  const viewHeaders = {'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature','X-Lab-View':'verified'};
+  if (path === SESSION_ACTIVITY) return registerActivity(request,db,principal,verifiedBody);
   const ownerArgs = [principal.id,principal.sessionDigest];
-  const owner = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
+  const session = await db.prepare(`SELECT s.remaining,${FRESH_OWNER_SIGN_IN} AS fresh,
+    EXISTS(SELECT 1 FROM account_owner o WHERE o.singleton=1 AND o.account_id=s.account_id) AS owner
+    FROM active_browser_sessions s WHERE s.account_id=? AND s.digest=?`).bind(...ownerArgs).first();
+  if (!session) return sessionEnded();
+  const viewHeaders = {'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature','X-Lab-View':'verified',
+    'X-Lab-Idle-Remaining':String(session.remaining)};
   if (path === '/dashboard') {
-    const review = owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
+    const review = session.owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
     return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review),request.method,viewHeaders);
   }
-  if (!owner) {
+  if (!session.owner) {
     if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return response('Forbidden',403,{'Vary':'Cookie'});
   }
@@ -82,15 +108,19 @@ async function privateRoute(request,env,path) {
     if (!['pending','active'].includes(status) || (after && !REQUEST_ID.test(after)))
       return reviewJson({error:'Invalid review filter.'},400);
     if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
-    const page = await db.prepare(`SELECT id,label,status,created_at FROM account_requests
-      WHERE status=? AND (status='active' OR expires_at>unixepoch()) AND id>? AND id<>?
-      AND EXISTS (${OWNER_SESSION}) ORDER BY id LIMIT 51`)
-      .bind(status,after,principal.id,...ownerArgs).all();
-    const items = page.results.slice(0,50);
+    // A live owner and empty queue yields a single null row. If authorization
+    // expires between the checks, there are zero rows and no queue response.
+    const page = await db.prepare(`SELECT a.id,a.label,a.status,a.created_at FROM (${OWNER_SESSION}) owner
+      LEFT JOIN (SELECT id,label,status,created_at FROM account_requests
+        WHERE status=? AND (status='active' OR expires_at>unixepoch()) AND id>? AND id<>?
+        ORDER BY id LIMIT 51) a ON 1=1 ORDER BY a.id`)
+      .bind(...ownerArgs,status,after,principal.id).all();
+    if (!page.results.length) return sessionEnded();
+    const items = page.results[0].id ? page.results.slice(0,50) : [];
     await recordAccountEvent(db,request,'owner_queue_read',path,Math.floor(Date.now()/1000));
     return reviewJson({items,after:page.results.length>50 ? items.at(-1).id : null});
   }
-  const result = await ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedBody);
+  const result = await ownerDecision(request,db,path,principal,session,ownerArgs,verifiedBody);
   if (path === REVIEW_DECISION && result.status >= 400 && result.status < 500) {
     await recordAccountEvent(db,request,'owner_confirmation_failed',path,Math.floor(Date.now()/1000));
   }
@@ -119,6 +149,7 @@ async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedB
         .bind(options.challenge,...args,...ownerArgs,input.id,previous,principal.sessionDigest)
     ]);
     if (inserted[1].meta.changes === 1) return reviewJson(options);
+    if (!(await db.prepare(OWNER_SESSION).bind(...ownerArgs).first())?.fresh) return reauthenticate();
     return reviewJson({error:'Refresh the queue or wait for unfinished confirmations to expire.'},409);
   }
 

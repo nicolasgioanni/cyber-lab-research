@@ -208,7 +208,7 @@
       showRequest(outcome.requestId);
     } else if (!register && outcome.status === 'active') {
       phase = 'complete';
-      location.replace('/dashboard');
+      location.replace(location.hash === '#review' ? '/review' : '/dashboard');
     } else {
       throw new Error('The account service returned an unexpected result. Start a fresh check.');
     }

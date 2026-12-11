@@ -4,7 +4,7 @@ The lab is building a security remediation engine for tracing dependency advisor
 
 ## Dashboard access
 
-Register a passkey, choose a label and keep the request ID. The operator uses the full ID to review each application personally. Approved members can sign in with their existing passkey. During the one-hour session, the same browser profile can refresh the dashboard or open a second tab. Private requests require a signature from that browser as well as the session cookie. [Request access](https://lab.nicolasmgioanni.dev/signup) · [Sign in](https://lab.nicolasmgioanni.dev/login) · [Account privacy](https://lab.nicolasmgioanni.dev/privacy)
+Register a passkey, choose a label and keep the request ID. The operator uses the full ID to review each application personally. Approved members can sign in with their existing passkey. While you use a private lab tab, you can refresh or open another tab in the same browser profile. Five minutes of inactivity locks private access across those tabs and requires your passkey again. The session also expires one hour after sign-in. Private requests require a signature from that browser as well as the session cookie. [Request access](https://lab.nicolasmgioanni.dev/signup) · [Sign in](https://lab.nicolasmgioanni.dev/login) · [Account privacy](https://lab.nicolasmgioanni.dev/privacy)
 
 The repository also preserves the fixtures, measurements and replay instructions for the lab’s published research.
 

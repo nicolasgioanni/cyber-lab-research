@@ -77,3 +77,21 @@ CREATE TABLE IF NOT EXISTS account_used_proofs (
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (session_digest,nonce)
 ) WITHOUT ROWID;
+
+-- Only an authenticated activity request writes this timestamp. Older bound
+-- sessions start from their original sign-in, including across a rollout.
+CREATE TABLE IF NOT EXISTS account_session_activity (
+  session_digest TEXT PRIMARY KEY NOT NULL REFERENCES account_sessions(digest) ON DELETE CASCADE,
+  last_active_at INTEGER NOT NULL
+);
+CREATE VIEW IF NOT EXISTS active_browser_sessions AS
+  SELECT live.*, live.valid_until - unixepoch() AS remaining
+  FROM (
+    SELECT s.digest,s.account_id,s.authenticated_at,k.public_key,k.key_id,k.challenge_key,
+           min(s.expires_at,coalesce(a.last_active_at,s.authenticated_at) + 300) AS valid_until
+    FROM account_sessions s
+    JOIN account_session_keys k ON k.session_digest=s.digest
+    JOIN account_requests r ON r.id=s.account_id AND r.status='active'
+    LEFT JOIN account_session_activity a ON a.session_digest=s.digest
+  ) live
+  WHERE live.valid_until > unixepoch();
