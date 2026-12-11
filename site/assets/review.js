@@ -3,6 +3,8 @@ window.addEventListener('lab-private-ready', () => {
   const list = document.getElementById('review-list');
   const message = document.getElementById('review-status');
   if (!list || !message) return;
+  const lifetime = new AbortController();
+  const listeners = {signal:lifetime.signal};
   const controls = document.createElement('div');
   controls.className = 'lab-source-links';
   list.before(controls);
@@ -217,10 +219,14 @@ window.addEventListener('lab-private-ready', () => {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) forgetQueue();
     else { load(false); loadSummary(); }
-  });
-  window.addEventListener('pagehide', forgetQueue);
-  window.addEventListener('pageshow', event => { if (event.persisted) { load(false); loadSummary(); } });
-  window.addEventListener('lab-private-suspended', () => { suspended = true; forgetQueue(); });
-  window.addEventListener('lab-session-ended', forgetQueue);
+  }, listeners);
+  window.addEventListener('pagehide', forgetQueue, listeners);
+  window.addEventListener('pageshow', event => { if (event.persisted) { load(false); loadSummary(); } }, listeners);
+  window.addEventListener('lab-private-suspended', () => {
+    suspended = true;
+    forgetQueue();
+    lifetime.abort();
+  }, listeners);
+  window.addEventListener('lab-session-ended', forgetQueue, listeners);
   load(false);
-}, {once:true});
+});

@@ -6,12 +6,16 @@ import {webcrypto} from 'node:crypto';
 
 const script = readFileSync(new URL('../site/assets/private.js', import.meta.url), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const allowed = () => new Response('<main></main>', {headers: {'Content-Type': 'text/html; charset=utf-8','X-Lab-View':'verified'}});
+const allowed = (seconds=300) => new Response('<main></main>', {headers: {
+  'Content-Type': 'text/html; charset=utf-8','X-Lab-View':'verified','X-Lab-Idle-Remaining':String(seconds)
+}});
 
 function privatePage() {
   const calls = [], redirects = [], timers = new Map();
-  let next = 0;
-  const window = new EventTarget(), document = new EventTarget();
+  let next = 0, now = 1700000000000, tick = 0;
+  const window = new EventTarget(), document = new EventTarget(), listeners = new Map();
+  const listen = window.addEventListener.bind(window);
+  window.addEventListener = (type,handler,options) => { listeners.set(type,handler); listen(type,handler,options); };
   const body = {hidden:false, content:'Neutral session check', replaceChildren(...nodes) { this.content = nodes.length ? 'Neutral retry' : ''; }};
   const nodes = [];
   document.createElement = tag => {
@@ -38,9 +42,13 @@ function privatePage() {
     redirects.push(dest);
   }};
   runInNewContext(script, {window, document, location, DOMParser, AbortController, Event,
+    Date:{now:()=>now}, performance:{now:()=>tick},
     setTimeout(fn, ms) { timers.set(++next, {fn, ms}); return next; },
     clearTimeout(id) { timers.delete(id); }});
-  return {calls, body, redirects, window, document, timers, nodes};
+  return {calls, body, redirects, window, document, timers, nodes,
+    advance(wall, monotonic=wall) { now+=wall; tick+=monotonic; },
+    input(type, overrides={}) { return listeners.get(type)({isTrusted:true,stopImmediatePropagation() {},...overrides}); }
+  };
 }
 
 test('the private shell requires a verified GET and rechecks the visible private path each minute', async () => {
@@ -59,7 +67,7 @@ test('the private shell requires a verified GET and rechecks the visible private
   assert.equal(ui.calls[1].options.method,'HEAD');
   ui.calls[1].resolve(new Response(null, {status:403}));
   await flush();
-  assert.deepEqual(ui.redirects, ['/login']);
+  assert.deepEqual(ui.redirects, ['/login#review']);
 });
 
 test('a stale in-flight success cannot reveal a hidden or restored private view', async () => {
@@ -80,16 +88,95 @@ test('a stale in-flight success cannot reveal a hidden or restored private view'
   assert.equal(ui.body.hidden, true);
   ui.window.dispatchEvent(Object.assign(new Event('pageshow'), {persisted:true}));
   assert.equal(ui.body.hidden, true);
-  ui.calls[2].resolve(new Response(null, {status:303, headers:{Location:'/login'}}));
+  assert.equal(ui.body.content, '');
+  assert.equal(ui.calls.length,2);
+  assert.deepEqual(ui.redirects, ['/review']);
+});
+
+test('only trusted private inputs report activity, without sending input contents', async () => {
+  const ui = privatePage();
+  ui.calls[0].resolve(allowed(280));
   await flush();
-  assert.deepEqual(ui.redirects, ['/login']);
+  ui.input('pointerdown',{isTrusted:false});
+  ui.input('keydown',{repeat:true});
+  ui.window.dispatchEvent(new Event('focus'));
+  assert.equal(ui.calls[1].options.method,'HEAD');
+  ui.calls[1].resolve(allowed(280));
+  await flush();
+  ui.input('keydown',{key:'private'});
+  assert.equal(ui.calls[2].path,'/api/session/activity');
+  assert.equal(ui.calls[2].options.body,'{}');
+  assert.equal(ui.calls[2].options.method,'POST');
+  ui.input('click');
+  assert.equal(ui.calls.length,3);
+  ui.calls[2].resolve(new Response(null,{status:204,headers:{'X-Lab-Idle-Remaining':'300'}}));
+  await flush();
+  ui.advance(4000);
+  ui.input('wheel');
+  assert.equal(ui.calls.length,3);
+  ui.advance(1000);
+  ui.input('pointerdown');
+  assert.equal(ui.calls.length,4);
+  ui.calls[3].resolve(new Response(null,{status:401}));
+  await flush();
+  assert.deepEqual(ui.redirects,['/login#review']);
+  assert.equal(ui.body.content,'');
+});
+
+test('the server deadline clears private content before rechecking activity in another tab', async () => {
+  const ui = privatePage();
+  ui.calls[0].resolve(allowed(3));
+  await flush();
+  const idle = [...ui.timers.values()].find(item=>item.ms===3000);
+  assert.ok(idle);
+  ui.advance(3000);
+  idle.fn();
+  assert.equal(ui.body.hidden,true);
+  assert.equal(ui.body.content,'');
+  assert.deepEqual(ui.redirects,[]);
+  assert.equal(ui.calls[1].options.method,'GET');
+  ui.calls[1].resolve(allowed(240)); await flush();
+  assert.equal(ui.body.hidden,false);
+  assert.equal(ui.body.content,'Private review queue');
+});
+
+test('returning from sleep cannot turn stale input into a new activity report',async()=>{
+  for(const [wall,mono] of [[310000,500],[-20000,310000]]) {
+    const ui=privatePage();
+    ui.calls[0].resolve(allowed()); await flush();
+    ui.advance(wall,mono);
+    let stopped=false;
+    ui.input('keydown',{stopImmediatePropagation(){stopped=true;}});
+    assert.ok(stopped);
+    assert.equal(ui.body.content,'');
+    assert.equal(ui.calls.length,2);
+    assert.equal(ui.calls[1].options.method,'GET');
+    ui.calls[1].resolve(new Response(null,{status:401})); await flush();
+    assert.deepEqual(ui.redirects,['/login#review']);
+  }
+});
+
+test('late signed reads cannot resurrect private contents after the idle deadline',async()=>{
+  const ui=privatePage();
+  ui.calls[0].resolve(allowed(90)); await flush();
+  const periodic=[...ui.timers.values()].find(item=>item.ms===60000);
+  periodic.fn();
+  ui.advance(90000);
+  const idle=[...ui.timers.values()].find(item=>item.ms===90000);
+  idle.fn();
+  ui.calls[1].resolve(allowed(60)); await flush();
+  assert.deepEqual(ui.redirects,[]);
+  assert.equal(ui.body.content,'');
+  assert.equal(ui.body.hidden,true);
+  ui.calls[2].resolve(new Response(null,{status:401})); await flush();
+  assert.deepEqual(ui.redirects,['/login#review']);
 });
 
 test('unsigned shell HTML never mounts the private view', async () => {
   const ui = privatePage();
   ui.calls[0].resolve(new Response(null, {headers:{'Content-Type':'text/html'}}));
   await flush();
-  assert.deepEqual(ui.redirects, ['/login']);
+  assert.deepEqual(ui.redirects, ['/login#review']);
 });
 
 test('a transient liveness failure clears private contents and offers an in-place retry without a passkey', async () => {

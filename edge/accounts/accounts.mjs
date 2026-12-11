@@ -272,10 +272,8 @@ export async function lookupSessionBinding(request, env) {
   if (new URL(request.url).origin !== ORIGIN) return null;
   const secret = readCookie(request, COOKIE);
   if (!secret) return null;
-  return env.LAB_EVENTS.prepare('SELECT r.id,s.authenticated_at AS authenticatedAt,s.digest AS sessionDigest,' +
-    ' k.public_key AS publicKey,k.key_id AS keyId,k.challenge_key AS challengeKey FROM account_sessions s' +
-    ' JOIN account_session_keys k ON k.session_digest=s.digest' +
-    " JOIN account_requests r ON r.id=s.account_id WHERE s.digest=? AND s.expires_at>unixepoch() AND r.status='active'")
+  return env.LAB_EVENTS.prepare('SELECT account_id AS id,authenticated_at AS authenticatedAt,digest AS sessionDigest,' +
+    ' public_key AS publicKey,key_id AS keyId,challenge_key AS challengeKey FROM active_browser_sessions WHERE digest=?')
     .bind(await hash(secret)).first();
 }
 
@@ -309,9 +307,10 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision, 
     const proof = binding && await consumeSessionProof(request,env.LAB_EVENTS,binding);
     if (!proof) return reply(401,{error:'Confirm this browser session to sign out.'});
     await input(new Request(request.url,{method:'POST',headers:request.headers,body:proof}),4096);
-    const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest=? AND expires_at>unixepoch()')
-      .bind(binding.sessionDigest).run();
-    if (revoked.meta.changes && onLogout) {
+    const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest IN' +
+      ' (SELECT digest FROM active_browser_sessions WHERE digest=?)').bind(binding.sessionDigest).run();
+    if (!revoked.meta.changes) return reply(401,{error:'Sign in to continue.'});
+    if (onLogout) {
       // Session revocation has committed. A telemetry outage must not block the browser cookie deletion.
       try { await onLogout(); } catch { console.error('Logout event could not be recorded.'); }
     }

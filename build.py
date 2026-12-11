@@ -164,7 +164,7 @@ def render():
     for route, title, description, action, links in [
             ('signup', 'Request access', 'Create a passkey and submit your request to the lab owner for review.',
              'register', '<a href="/login">Sign in with an approved passkey</a>'),
-            ('login', 'Sign in', 'Use the passkey associated with your approved lab account.',
+            ('login', 'Sign in', 'Sign in with your approved passkey. The dashboard locks after five minutes of inactivity.',
              'login', '<a href="/signup">Request access</a>')]:
         registration = action == 'register'
         fields = (ROOT / 'signup-fields.html').read_text() if registration else ''

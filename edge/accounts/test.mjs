@@ -278,3 +278,36 @@ test('a different approved account signing in cannot revoke a session via its co
   assert.equal((await h.binding(first.cookie)).id,a.id);
   assert.equal((await h.binding(second.cookie)).id,b.id);
 });
+
+test('bound sessions use original sign-in until activity and passive challenges cannot postpone either deadline',async t => {
+  let now=Math.floor(Date.now()/1000);
+  t.mock.method(Date,'now',()=>now*1000);
+  const h=harness(), auth=authenticator();
+  h.db.engine.function('unixepoch',()=>now);
+  const {id,handle}=await makeAccount(h,auth);
+  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const first=await signIn(h,auth,handle,1);
+  const firstBinding=await h.binding(first.cookie);
+  assert.equal(firstBinding.authenticatedAt,now);
+  now+=299;
+  const challenge=await h.challenge(first.cookie);
+  assert.equal(challenge.status,200);
+  const proof=h.browser.headers((await challenge.json()).nonce,'POST','/api/accounts/logout','{}');
+  now++;
+  assert.equal(await h.binding(first.cookie),null);
+  assert.equal((await h.challenge(first.cookie)).status,401);
+  assert.equal((await h.post('logout',{},first.cookie,revision,proof)).status,401);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_session_activity').get().n,0);
+  const second=await signIn(h,auth,handle,2);
+  const next=await h.binding(second.cookie);
+  assert.equal(next.authenticatedAt,now);
+  assert.equal(await h.binding(first.cookie),null);
+  now+=3599;
+  h.db.engine.prepare('INSERT INTO account_session_activity(session_digest,last_active_at) VALUES(?,?)')
+    .run(next.sessionDigest,now);
+  assert.equal((await h.challenge(second.cookie)).status,200);
+  now++;
+  assert.equal((await h.challenge(second.cookie)).status,401);
+  await pruneAccounts(h.db);
+  assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_session_activity').get().n,0);
+});

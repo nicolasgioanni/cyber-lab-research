@@ -73,9 +73,7 @@ export async function consumeSessionProof(request, db, binding) {
   const results = await db.batch([
     db.prepare('DELETE FROM account_used_proofs WHERE session_digest=? AND expires_at<=unixepoch()').bind(binding.sessionDigest),
     db.prepare('INSERT OR IGNORE INTO account_used_proofs(session_digest,nonce,expires_at)' +
-      ' SELECT s.digest,?,? FROM account_sessions s JOIN account_requests r ON r.id=s.account_id' +
-      ' JOIN account_session_keys k ON k.session_digest=s.digest' +
-      " WHERE s.digest=? AND k.key_id=? AND r.status='active' AND s.expires_at>unixepoch() AND ?>unixepoch()")
+      ' SELECT digest,?,? FROM active_browser_sessions WHERE digest=? AND key_id=? AND ?>unixepoch()')
       .bind(nonce,expiry,binding.sessionDigest,binding.keyId,expiry)
   ]);
   return results[1].meta.changes === 1 ? body : null;

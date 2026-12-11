@@ -4,7 +4,7 @@
   const encoder = new TextEncoder();
   const storeName = 'signing-keys';
   const privatePaths = new Set(['/dashboard', '/review', '/api/review/requests', '/api/review/security-summary',
-    '/api/review/decision/options', '/api/review/decision', '/api/accounts/logout']);
+    '/api/review/decision/options', '/api/review/decision', '/api/accounts/logout', '/api/session/activity']);
   let database;
   let documentKey;
 

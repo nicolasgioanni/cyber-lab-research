@@ -533,7 +533,7 @@ test('protected pages, aliases and owner APIs never render private data before a
   for (const route of ['/dashboard','/review']) {
     for (const method of ['GET','HEAD']) {
       const res=await call(e,route,{method});
-      assert.equal(res.headers.get('Location'),'/login'); assert.equal(await res.text(),'');
+      assert.equal(res.headers.get('Location'),route==='/review'?'/login#review':'/login'); assert.equal(await res.text(),'');
     }
     assert.equal((await call(e,route,{otherHost:'https://demo.pages.dev'})).headers.get('Location'),host+route);
     assert.equal(existsSync(join(runtime,route.slice(1)+'.html')),false);
@@ -638,6 +638,126 @@ test('bound sessions have an absolute deadline independent of the admission prov
   assert.equal(select(e,'SELECT count(*) n FROM account_used_proofs')[0].n,0);
 });
 
+test('private tabs share a five-minute inactivity deadline and only signed activity can extend it',async t=>{
+  const e=env(), db=e.LAB_EVENTS.engine;
+  const start=Math.floor(Date.now()/1000);
+  let now=start;
+  t.mock.method(Date,'now',()=>now*1000);
+  db.function('unixepoch',()=>now);
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), other=accountFixture(e,'active');
+  const pending=accountFixture(e,'pending').id;
+  const activity='/api/session/activity', queue='/api/review/requests';
+  const post={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
+  const remaining=r=>Number(r.headers.get('X-Lab-Idle-Remaining'));
+  const expiry=()=>select(e,'SELECT expires_at FROM account_sessions WHERE digest=?',owner.digest)[0].expires_at;
+
+  now+=240;
+  // Loading another tab, refreshing, background liveness and opening the queue are reads.
+  assert.equal((await call(e,'/review',{cookie:owner.cookie})).status,200);
+  assert.equal(remaining(await browserCall(e,owner,'/review')),60);
+  assert.equal(remaining(await browserCall(e,owner,'/dashboard',{method:'HEAD'})),60);
+  assert.ok((await (await browserCall(e,owner,queue)).json()).items.some(item=>item.id===pending));
+  assert.equal((await call(e,activity,{...post,cookie:owner.cookie})).status,401);
+  assert.equal((await call(e,activity,{...post,cookie:owner.cookie,origin:'https://example.org'})).status,403);
+  assert.equal(remaining(await browserCall(e,owner,'/review')),60);
+
+  // An authentic foreground signal can renew both tabs. A duplicate must never renew twice.
+  const nonce=await sessionChallenge(e,owner);
+  const headers={...post.headers,...sessionProof(owner.browser.privateKey,nonce,activity,post)};
+  const send=()=>call(e,activity,{...post,headers,cookie:owner.cookie});
+  const first=await send();
+  assert.equal(first.status,204);
+  assert.equal(remaining(first),300);
+  now+=15;
+  assert.equal((await send()).status,401);
+  assert.equal(remaining(await browserCall(e,owner,'/dashboard',{method:'HEAD'})),285);
+  assert.equal(remaining(await browserCall(e,other,'/dashboard')),45);
+  assert.equal(expiry(),start+3600);
+
+  now=start+539;
+  const finalNonce=await sessionChallenge(e,owner);
+  assert.equal(remaining(await browserCall(e,owner,'/review')),1);
+  now+=1;
+  for (const [path,options] of [[activity,post],[queue,{}],['/api/review/security-summary',{}]]) {
+    const staleHeaders={...options.headers,...sessionProof(owner.browser.privateKey,finalNonce,path,options)};
+    const res=await call(e,path,{...options,cookie:owner.cookie,headers:staleHeaders});
+    assert.equal(res.status,401);
+    assert.ok(!(await res.text()).includes(pending));
+  }
+  assert.equal((await call(e,'/api/session/challenge',{...post,cookie:owner.cookie})).status,401);
+  for(const path of ['/dashboard','/review']) {
+    const locked=await call(e,path,{cookie:owner.cookie});
+    assert.equal(locked.status,303);
+    assert.equal(await locked.text(),'');
+  }
+  assert.equal(expiry(),start+3600);
+});
+
+test('an in-flight activity or private operation cannot complete after the idle boundary',async t=>{
+  const start=Math.floor(Date.now()/1000);
+  let now=start;
+  t.mock.method(Date,'now',()=>now*1000);
+  // Pause each operation independently immediately before its final database statement.
+  for (const operation of ['activity','queue','summary','decision']) {
+    now=start;
+    const e=env(), db=e.LAB_EVENTS;
+    db.engine.function('unixepoch',()=>now);
+    await call(e,'/login');
+    const owner=accountFixture(e,'active',true), pending=accountFixture(e,'pending');
+    now=start+299;
+    let path, options={}, statement;
+    if (operation==='activity') {
+      path='/api/session/activity';
+      options={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
+      statement='INSERT INTO account_session_activity';
+    } else if (operation==='queue') {
+      path='/api/review/requests';
+      statement='SELECT a.id,a.label,a.status';
+    } else if (operation==='summary') {
+      path='/api/review/security-summary';
+      statement='SELECT unixepoch() AS asOf';
+    } else {
+      path='/api/review/decision';
+      const decision=await preparedReview(e,owner,pending.id,'approve',1);
+      options={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)};
+      statement='INSERT INTO account_review_log(';
+    }
+    const nonce=await sessionChallenge(e,owner);
+    const prepare=db.prepare.bind(db);
+    db.prepare=sql=>{
+      if (sql.startsWith(statement)) now=start+300;
+      return prepare(sql);
+    };
+    const headers={...options.headers,...sessionProof(owner.browser.privateKey,nonce,path,options)};
+    const result=await call(e,path,{cookie:owner.cookie,...options,headers});
+    assert.equal(now,start+300,operation);
+    assert.equal(result.status,401,operation);
+    assert.ok(!(await result.text()).includes(pending.id));
+    assert.equal(select(e,'SELECT status FROM account_requests WHERE id=?',pending.id)[0].status,'pending');
+    assert.equal(select(e,'SELECT count(*) AS n FROM active_browser_sessions')[0].n,0);
+  }
+});
+
+test('activity cannot extend the one-hour absolute limit or give a legacy session a new lease on migration',async t=>{
+  const e=env(), db=e.LAB_EVENTS.engine;
+  let now=Math.floor(Date.now()/1000);
+  t.mock.method(Date,'now',()=>now*1000);
+  db.function('unixepoch',()=>now);
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true), old=accountFixture(e,'active');
+  const post={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
+  db.prepare('DELETE FROM account_session_activity WHERE session_digest=?').run(old.digest);
+  db.prepare('UPDATE account_sessions SET authenticated_at=? WHERE digest=?').run(now-301,old.digest);
+  assert.equal((await call(e,'/api/session/challenge',{...post,cookie:old.cookie})).status,401);
+  db.prepare('UPDATE account_sessions SET expires_at=? WHERE digest=?').run(now+10,owner.digest);
+  const renewed=await browserCall(e,owner,'/api/session/activity',post);
+  assert.equal(renewed.status,204);
+  assert.equal(renewed.headers.get('X-Lab-Idle-Remaining'),'10');
+  now+=10;
+  assert.equal((await call(e,'/api/session/challenge',{...post,cookie:owner.cookie})).status,401);
+});
+
 test('only a recently authenticated owner may approve, deny or revoke; audit and session changes are atomic', async () => {
   const e=env(); await call(e,'/signup');
   const owner=accountFixture(e,'active',true), applicant=accountFixture(e,'pending'), denied=accountFixture(e,'pending');
@@ -668,6 +788,7 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   assert.equal((await browserCall(e,applicant,'/dashboard')).status,200);
   const revoke = await preparedReview(e,owner,applicant.id,'revoke',3);
   assert.equal((await reviewPost(e,applicant,'',revoke)).status,403);
+  await browserCall(e,owner,'/api/session/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch()-601 WHERE digest=?').run(owner.digest);
   assert.equal((await decide(revoke)).status,401);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch() WHERE digest=?').run(owner.digest);
@@ -708,10 +829,12 @@ test('owner freshness is checked at transaction time as the database clock cross
   const db=e.LAB_EVENTS;
   let clock=Math.floor(Date.now()/1000);
   db.engine.function('unixepoch',() => clock);
+  await browserCall(e,owner,'/api/session/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  db.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch()-599 WHERE digest=?').run(owner.digest);
   const proof=await preparedReview(e,owner,applicant.id,'approve',1);
   const prepare=db.prepare.bind(db);
   db.prepare=sql => {
-    if (sql.startsWith('INSERT INTO account_review_log(')) clock+=601;
+    if (sql.startsWith('INSERT INTO account_review_log(')) clock+=2;
     return prepare(sql);
   };
   const res=await browserCall(e,owner,'/api/review/decision',{method:'POST',

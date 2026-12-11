@@ -21,6 +21,7 @@ const ACCOUNT_OUTCOMES = {
 };
 const ACCOUNT_PAGES = new Set(['/login', '/signup', '/dashboard', '/review']);
 const SESSION_CHALLENGE = '/api/session/challenge';
+const SESSION_ACTIVITY = '/api/session/activity';
 const REVIEW_LIST = '/api/review/requests';
 const REVIEW_SUMMARY = '/api/review/security-summary';
 const REVIEW_DECISION = '/api/review/decision';
@@ -299,11 +300,12 @@ async function serve(request, env, fetcher) {
   }
   const accountPost = ACCOUNT_POSTS.has(path);
   const sessionChallenge = path === SESSION_CHALLENGE;
+  const sessionActivity = path === SESSION_ACTIVITY;
   const reviewPost = path === REVIEW_DECISION || path === REVIEW_OPTIONS;
-  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost || sessionChallenge;
+  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost || sessionChallenge || sessionActivity;
   const logout = path === '/api/accounts/logout';
   const reviewRead = path === REVIEW_LIST || path === REVIEW_SUMMARY;
-  if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead && !sessionChallenge)
+  if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead && !sessionChallenge && !sessionActivity)
     return response('Not found',404);
   if (postOnly ? method !== 'POST' : !read)
     return response('Method not allowed',405,{Allow:postOnly ? 'POST' : 'GET, HEAD'});
@@ -381,7 +383,7 @@ async function serve(request, env, fetcher) {
     return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method,
       {'Content-Security-Policy':TURNSTILE_CSP});
   }
-  if (path === '/dashboard' || path === '/review' || reviewRead || reviewPost) {
+  if (path === '/dashboard' || path === '/review' || sessionActivity || reviewRead || reviewPost) {
     return privateRoute(request,env,path);
   }
   if (path === VERIFY) {
