@@ -29,6 +29,7 @@ class Rejection extends Error {
 function reject(status, message) { throw new Rejection(status, message); }
 function reply(status, data, cookies = []) {
   const headers = new Headers({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+  if (status === 429 || status === 503) headers.set('Retry-After','10');
   if (data !== null) headers.set('Content-Type', 'application/json; charset=utf-8');
   for (const value of cookies) headers.append('Set-Cookie', value);
   return new Response(data === null ? null : JSON.stringify(data), {status,headers});
@@ -138,11 +139,12 @@ async function options(request, env, data, kind, fetcher, revision) {
     : await generateAuthenticationOptions({rpID:RP, userVerification:'required', timeout:120000});
   const secret = opaque();
   const cookieHash = await hash(secret);
+  const expiresAt = now + CHALLENGE_AGE;
   const insert = db.prepare(
     'INSERT OR IGNORE INTO account_challenges(challenge,cookie_hash,token_hash,kind,label,user_handle,policy_revision,expires_at)' +
     ' SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM account_challenges WHERE kind=?) < 1500'
   ).bind(config.challenge,cookieHash,await hash(data.token),kind,label,config.user?.id || null,
-    kind === 'register' ? revision : null,now + CHALLENGE_AGE,kind);
+    kind === 'register' ? revision : null,expiresAt,kind);
   const result = kind === 'register' ? await insert.run() : (await db.batch([
     insert,
     db.prepare('INSERT INTO account_login_keys(challenge,public_key,key_id)' +
@@ -150,7 +152,10 @@ async function options(request, env, data, kind, fetcher, revision) {
       .bind(data.publicKey,keyId,config.challenge,cookieHash),
   ]))[0];
   if (!result.meta.changes) reject(429, 'Request another browser check and try again shortly.');
-  return reply(200, config, [...clear, cookie(CHALLENGE_COOKIE + config.challenge, secret, CHALLENGE_AGE)]);
+  const response = reply(200, config, [...clear, cookie(CHALLENGE_COOKIE + config.challenge, secret, CHALLENGE_AGE)]);
+  response.headers.set('X-Lab-Challenge-Expires-At', String(expiresAt * 1000));
+  response.headers.set('X-Lab-Server-Time', String(Date.now()));
+  return response;
 }
 
 function readChallenge(credential, kind) {

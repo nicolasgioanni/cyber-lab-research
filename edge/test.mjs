@@ -346,6 +346,27 @@ test('guests receive just the portal and public notices, including in raw HTML, 
   }
 });
 
+test('direct account pages disclose monitoring and link to a usable private recovery route', async () => {
+  const e=env();
+  const login=await (await call(e,'/login')).text();
+  const signup=await (await call(e,'/signup')).text();
+  for (const html of [login,signup]) {
+    const notice=html.match(/<p class="[^"]*account-monitoring[^"]*">([\s\S]*?)<\/p>/)?.[0];
+    assert.ok(notice && html.indexOf(notice)<html.indexOf('<form'));
+    assert.match(notice,/Cloudflare/);
+    assert.match(notice,/href="\/access-notice"/);
+  }
+  assert.match(login,/href="\/security#account-recovery">Lost your passkey/);
+  const handoff=signup.match(/<p [^>]*id="request-handoff"[^>]*>([\s\S]*?)<\/p>/)?.[0];
+  assert.ok(handoff && signup.indexOf(handoff)<signup.indexOf('id="request-label"'));
+  assert.match(handoff,/request ID/i);
+  assert.match(handoff,/14 days/);
+  assert.match(handoff,/href="\/security#account-recovery"/);
+  const help=await (await call(e,'/security')).text();
+  assert.match(help,/id="account-recovery"/);
+  assert.match(help,/href="mailto:/);
+});
+
 test('upgrades legacy events, verifies the displayed policy revision, and preserves old records', async () => {
   const e = env();
   e.LAB_EVENTS.engine.exec(`CREATE TABLE access_events (

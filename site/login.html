@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/assets/portal.css">
   <script src="/assets/theme.js"></script><script defer src="/assets/session.js"></script><script defer src="/assets/accounts.js"></script>
 </head>
-<body class="login-page" data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="ac788c5599f6aaf5">
+<body class="login-page" data-sitekey="__TURNSTILE_SITEKEY__" data-policy-revision="10f7d74d96b8cab4">
 <div class="site-shell" data-glass-effects="true">
   <a class="lab-skip-link" href="#lab-main">Skip to content</a>
   <header class="blob-header" data-header-state="expanded">
@@ -47,6 +47,7 @@
     <div id="account-intro">
       <h1 class="page-title" id="account-heading">Sign in</h1>
       <p class="page-description">Sign in with your approved passkey. The dashboard locks after five minutes of inactivity.</p>
+      <p class="account-hint account-monitoring">Cloudflare checks your browser when this page opens. The lab logs access decisions and connection details for security. <a href="/access-notice" target="_blank" rel="noopener noreferrer">Read the Access Notice</a>.</p>
     </div>
     <form id="account-form" class="account-form" data-action="login" method="post" autocomplete="off">
 
@@ -59,7 +60,7 @@
       <noscript><p>Enable JavaScript to complete the browser check and use a passkey.</p></noscript>
     </form>
 
-    <nav class="lab-source-links account-links" aria-label="Account help"><a href="/signup">Request access</a><a href="/privacy">Privacy policy</a></nav>
+    <nav class="lab-source-links account-links" aria-label="Account help"><a href="/security#account-recovery">Lost your passkey?</a><a href="/signup">Request access</a><a href="/privacy">Privacy policy</a></nav>
   </section>
 </div>
 </main>
