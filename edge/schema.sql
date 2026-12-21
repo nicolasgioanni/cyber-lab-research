@@ -105,3 +105,34 @@ CREATE TABLE IF NOT EXISTS account_review_challenges (
 );
 CREATE INDEX IF NOT EXISTS account_review_challenges_expiry ON account_review_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS account_review_challenges_session ON account_review_challenges(session_digest);
+
+-- Only new acceptances have a revision-bound reusable browser proof.
+CREATE TABLE IF NOT EXISTS visit_bindings (
+  grant_digest TEXT PRIMARY KEY REFERENCES admission_grants(digest) ON DELETE CASCADE,
+  secret_hash TEXT NOT NULL UNIQUE,
+  revision TEXT NOT NULL,
+  challenge_key TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS visit_used_proofs (
+  grant_digest TEXT NOT NULL REFERENCES visit_bindings(grant_digest) ON DELETE CASCADE,
+  nonce TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY(grant_digest, nonce)
+) WITHOUT ROWID;
+
+-- Administrative owner changes invalidate any guest approval first. Express
+-- this separately so installations with existing role triggers also upgrade.
+CREATE TRIGGER IF NOT EXISTS drop_guest_ticket_on_assignment AFTER INSERT ON account_owner
+BEGIN
+  DELETE FROM guest_session_tickets WHERE account_id=NEW.account_id;
+END;
+CREATE TRIGGER IF NOT EXISTS drop_guest_ticket_on_transfer AFTER UPDATE OF account_id ON account_owner
+WHEN OLD.account_id<>NEW.account_id
+BEGIN
+  DELETE FROM guest_session_tickets WHERE account_id IN (OLD.account_id,NEW.account_id);
+END;
+CREATE TRIGGER IF NOT EXISTS drop_owner_access_on_removal AFTER DELETE ON account_owner
+BEGIN
+  DELETE FROM account_sessions WHERE account_id=OLD.account_id;
+  DELETE FROM guest_session_tickets WHERE account_id=OLD.account_id;
+END;

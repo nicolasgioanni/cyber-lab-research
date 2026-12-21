@@ -15,11 +15,11 @@ const host = 'https://lab.nicolasmgioanni.dev';
 const runtime = mkdtempSync(join(tmpdir(),'lab-edge-'));
 const encoder = new TextEncoder();
 const algorithm = {name:'ECDSA',namedCurve:'P-256'};
-let handle;
+let handle,revision,snapshot;
 before(async () => {
   execFileSync('python3',['edge/package.py',runtime],{cwd:root});
-  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle};');
-  ({handle} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
+  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,homeSnapshot};');
+  ({handle,POLICY_REVISION:revision,homeSnapshot:snapshot} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
 });
 after(() => rmSync(runtime,{force:true,recursive:true}));
 
@@ -249,7 +249,8 @@ test('rejected routing and anonymous exit actions leave the lab event log untouc
   const logout=await call(e,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(logout.status,401);
   assert.equal(logout.headers.get('Set-Cookie'),null);
-  assert.equal(count(),0);
+  assert.equal(count(),1);
+  assert.deepEqual(select(e,'SELECT event FROM access_events').map(x=>x.event),['verification_opened']);
 });
 
 test('a full visit log budget still serves the entry page and preserves the admission budget',async()=>{
@@ -348,8 +349,9 @@ test('guests receive just the portal and public notices, including in raw HTML, 
 
 test('direct account pages disclose monitoring and link to a usable private recovery route', async () => {
   const e=env();
-  const login=await (await call(e,'/login')).text();
-  const signup=await (await call(e,'/signup')).text();
+  const entry=await enterLab(e);
+  const login=await (await admittedCall(e,entry,'/login')).text();
+  const signup=await (await admittedCall(e,entry,'/signup')).text();
   for (const html of [login,signup]) {
     const notice=html.match(/<p class="[^"]*account-monitoring[^"]*">([\s\S]*?)<\/p>/)?.[0];
     assert.ok(notice && html.indexOf(notice)<html.indexOf('<form'));
@@ -387,7 +389,7 @@ test('upgrades legacy events, verifies the displayed policy revision, and preser
   assert.equal((await accept(e,old,await sign(oldId,old))).status,403);
   const accepted = await accept(e,n,await sign(id,n));
   assert.equal(accepted.status,200);
-  assert.equal(accepted.headers.get('X-Lab-Session-Seconds'),'3600');
+  assert.equal(accepted.headers.get('X-Lab-Session-Seconds'),'300');
   const html = await accepted.text();
   assert.match(html,/data-portal-home/);
   assert.equal(select(e,"SELECT policy_revision FROM access_events WHERE event='accepted' ORDER BY id DESC")[0].policy_revision,n.policyRevision);
@@ -443,6 +445,7 @@ function reviewPost(e,account,path,body,overrides={}) {
 function seedSession(e,account,principal=account.id) {
   const db=e.LAB_EVENTS.engine;
   db.prepare('INSERT INTO account_sessions VALUES(?,?,unixepoch(),unixepoch()+3600)').run(account.digest,principal);
+  db.prepare('INSERT INTO account_session_revision(session_digest,policy_revision) VALUES(?,?)').run(account.digest,revision);
   db.prepare('INSERT INTO account_session_keys(session_digest,public_key,key_id,challenge_key) VALUES(?,?,?,?)')
     .run(account.digest,account.browser.publicKey,account.browser.keyId,randomBytes(32).toString('base64url'));
 }
@@ -489,7 +492,8 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   assert.equal(initial.cleanupStatus,'unknown');
   assert.equal(initial.lastCleanup,null);
 
-  const login=(stage,body,extra={})=>call(e,'/api/accounts/login/'+stage,
+  const entry=await enterLab(e);
+  const login=(stage,body,extra={})=>admittedCall(e,entry,'/api/accounts/login/'+stage,
     {method:'POST',headers:json,body:JSON.stringify(body),...extra});
   for(let i=0;i<5;i++) assert.equal((await login('verify',{})).status,403);
   // The old deployment didn't label the cause. Include only its final verify route.
@@ -552,7 +556,7 @@ test('observations are bounded by route and minute, expire, and grant no access 
   assert.equal((await summary()).cleanupStatus,'stale');
   // A failed cleanup cannot attest to success. Optional event recording cannot
   // turn a provider refusal into success, or undo a completed session revocation.
-  e.LAB_EVENTS.engine.exec('DROP TABLE security_samples');
+  e.LAB_EVENTS.engine.exec('DROP TABLE monitor_stream; DROP TABLE security_samples');
   await assert.rejects(prune.scheduled(null,e));
   assert.ok(select(e,'SELECT unixepoch()-last_success gap FROM retention_health')[0].gap>=7201);
   assert.equal((await call(e,'/api/accounts/login/options',{method:'POST'})).status,429);
@@ -946,4 +950,123 @@ test('owner confirmation requires user verification, a live challenge and the is
   assert.equal(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n,0);
   assert.equal(select(e,'SELECT status FROM account_requests WHERE id=?',applicant.id)[0].status,'pending');
   assert.equal(select(e,'SELECT count(*) AS n FROM account_review_log')[0].n,0);
+});
+
+async function enterLab(e) {
+  const id=await identity(), pending=await notice(e,id);
+  const result=await accept(e,pending,await sign(id,pending));
+  assert.equal(result.status,200);
+  const entry=result.headers.getSetCookie().find(value=>value.startsWith('__Host-lab_entry='));
+  assert.match(entry,/; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=300$/);
+  return {id,cookie:entry.split(';')[0]};
+}
+
+async function visitorHeaders(e,entry,path,{method='GET',body=''}={}) {
+  const result=await call(e,'/access/challenge',{method:'POST',cookie:entry.cookie});
+  assert.equal(result.status,200);
+  const {keyId,nonce}=await result.json();
+  assert.equal(keyId,entry.id.keyId);
+  const hash=createHash('sha256').update(body).digest('hex');
+  const msg=JSON.stringify(['lab-visit-v1',nonce,method,host+path,hash]);
+  const proof=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},entry.id.privateKey,encoder.encode(msg));
+  return {'X-Lab-Entry':'visit','X-Lab-Nonce':nonce,'X-Lab-Signature':Buffer.from(proof).toString('base64')};
+}
+async function admittedCall(e,entry,path,opts={}) {
+  const headers={...opts.headers,...await visitorHeaders(e,entry,path,opts)};
+  return call(e,path,{...opts,cookie:[entry.cookie,opts.cookie].filter(Boolean).join('; '),headers});
+}
+test('each new path hides the account forms, a visitor cookie alone cannot read them or start a ceremony',async()=>{
+  const e=env(),entry=await enterLab(e);
+  for (const path of ['/login','/signup','/verify']) {
+    for(const cookie of ['',entry.cookie]) {
+      const html=await (await call(e,path,{cookie})).text();
+      assert.match(html,/id="turnstile-widget"/);
+      assert.doesNotMatch(html,/id="account-form"|data-portal-home/);
+      assert.equal(html.match(/<details name="notice"/g).length,5);
+      assert.equal((await call(e,path,{cookie,headers:{'X-Lab-Entry':'visit'}})).status,401);
+    }
+    const signed={cookie:entry.cookie,headers:await visitorHeaders(e,entry,path)};
+    const pair=await Promise.all([call(e,path,signed),call(e,path,signed)]);
+    assert.deepEqual(pair.map(r=>r.status).sort(),[200,401]);
+    assert.match(await pair.find(r=>r.ok).text(),path==='/verify'?/data-portal-home/:/id="account-form"/);
+  }
+  for (const stage of ['login/options','login/verify','register/options','register/verify']) {
+    const res=await call(e,'/api/accounts/'+stage,{method:'POST',cookie:entry.cookie,body:'{}'});
+    assert.equal(res.status,401);
+  }
+  assert.equal(select(e,'SELECT * FROM account_challenges').length,0);
+});
+test('visitor proof checks body, route, revision and original expiry independently of cookie lifetime',async()=>{
+  const e=env(),entry=await enterLab(e);
+  const path='/api/accounts/login/options', method='POST',body='{}';
+  const headers=await visitorHeaders(e,entry,path,{method,body}),cookie=entry.cookie;
+  assert.equal((await call(e,path,{method,body:'{ }',cookie,headers})).status,401);
+  assert.equal((await call(e,path.replace('login','register'),{method,body,cookie,headers})).status,401);
+  const late=await visitorHeaders(e,entry,'/signup');
+  e.LAB_EVENTS.engine.exec("UPDATE visit_bindings SET revision='changed'");
+  assert.equal((await call(e,'/access/challenge',{method,cookie})).status,401);
+  assert.equal((await call(e,'/signup',{headers:late,cookie})).status,401);
+  e.LAB_EVENTS.engine.prepare("UPDATE visit_bindings SET revision=?").run(revision);
+  e.LAB_EVENTS.engine.exec("UPDATE admission_grants SET expires=unixepoch()+25");
+  const res=await admittedCall(e,entry,'/login');
+  assert.ok(+res.headers.get('X-Lab-Session-Seconds')<=25);
+  e.LAB_EVENTS.engine.exec("UPDATE admission_grants SET expires=unixepoch()");
+  assert.equal((await call(e,'/signup',{headers:late,cookie})).status,401);
+  assert.equal((await call(e,path,{headers,body,method,cookie})).status,401);
+});
+test('a signed session carries current acceptance across tabs only until the session or revision ends',async()=>{
+  const e=env(); await call(e,'/verify');
+  const owner=accountFixture(e,'active',true);
+  const read=()=>browserCall(e,owner,'/login',{headers:{'X-Lab-Entry':'session'}});
+  assert.equal((await read()).status,200);
+  e.LAB_EVENTS.engine.exec("UPDATE account_session_revision SET policy_revision='old'");
+  assert.equal((await call(e,'/api/session/challenge',{method:'POST',cookie:owner.cookie,headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
+});
+
+test('owner monitoring separates lab alerts from examples, grants no guest access or live data while staged',async()=>{
+  const e=env(),path='/api/review/monitor';
+  await call(e,'/verify');
+  const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
+  assert.equal((await call(e,path,{cookie:owner.cookie})).status,401);
+  assert.equal((await browserCall(e,guest,path)).status,403);
+  assert.equal((await browserCall(e,guest,'/api/review/device-check')).status,403);
+  assert.equal((await browserCall(e,owner,path+'?query=all')).status,400);
+  const result=await browserCall(e,owner,path);
+  assert.equal(result.status,200);
+  assert.match(result.headers.get('Cache-Control'),/no-store/);
+  const data=await result.json();
+  assert.equal(data.home.source,'synthetic');
+  assert.equal(data.home.alerts.length,1);
+  assert.ok(data.lab.alerts.some(x=>x.event==='owner_role_changed'));
+  assert.equal(data.lab.delivery,'unconfigured');
+  assert.equal(JSON.stringify(data).includes(owner.id),false);
+  let calls=0;
+  Object.assign(e,{LAB_HOME_MODE:'live',LAB_HOME_TOKEN:'a'.repeat(64),LAB_HOME:{fetch(){calls++;throw Error();}}});
+  const live=await (await browserCall(e,owner,path)).json();
+  assert.equal(live.home.health.status,'disconnected');
+  assert.equal(live.home.events.length,0);
+  assert.equal(calls,0);
+  assert.equal((await call(e,'/api/soc/events?after=0',{cookie:owner.cookie})).status,403);
+  assert.equal((await call(e,'/api/soc/events?after=0',{otherHost:'https://example.pages.dev'})).status,403);
+});
+
+test('home connector projects only the allowed fields and fails closed on expired data',async()=>{
+  const now=Math.floor(Date.now()/1000);
+  const read=(data,mode='enforced')=>snapshot({LAB_HOME_MODE:'live',LAB_HOME_TOKEN:'a'.repeat(64),LAB_HOME:{
+    fetch:async (url,opts)=>{
+      assert.equal(url,'https://home.internal/v1/snapshot');
+      assert.equal(opts.method,'GET');assert.equal(opts.redirect,'error');
+      assert.equal(opts.headers.Authorization,'Bearer '+'a'.repeat(64));
+      return Response.json(data);
+    }}},mode,now);
+  const source={source:'home',version:1,asOf:now,health:{status:'current',lastSync:now-8,gap:false,more:false},hosts:[],alerts:[],
+    events:[{event:'accepted',id:1,at:now-300,outcome:'allowed',severity:'info',route:'admission',ip:'192.0.2.1',
+      country:'US',revision:'1234567890abcdef',privateLabel:'must not leave'}]};
+  const clean=await read(source);
+  assert.equal(clean.events[0].ip,'192.0.2.1');
+  assert.ok(!JSON.stringify(clean).includes('must not leave'));
+  source.health.lastSync=now-1000;
+  assert.equal((await read(source)).health.status,'stale');
+  source.events[0].at=now-604800;
+  assert.equal((await read(source)).health.status,'disconnected');
 });

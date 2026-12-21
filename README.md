@@ -4,7 +4,7 @@ This repository publishes the lab’s research, measurements, and reproduction i
 
 ## Dashboard access
 
-Register a passkey, choose a label and keep the request ID. The operator uses the full ID to review each application personally. Approved members can sign in with their existing passkey. While you use a private lab tab, you can refresh or open another tab in the same browser profile. Five minutes of inactivity locks private access across those tabs and requires your passkey again. The session also expires one hour after sign-in. Private requests require a signature from that browser as well as the session cookie. [Request access](https://lab.nicolasmgioanni.dev/signup) · [Sign in](https://lab.nicolasmgioanni.dev/login) · [Account privacy](https://lab.nicolasmgioanni.dev/privacy)
+Register a passkey, choose a label and keep the request ID. The operator uses the full ID to review each application personally. Each guest approval permits one successful session. After it ends, using the same passkey requests a new review. The owner must approve a new session before the guest can return. While you use a private lab tab, you can refresh or open another tab in the same browser profile. Five minutes of inactivity locks private access across those tabs and requires your passkey again. The session also expires one hour after sign-in. Private requests require a signature from that browser as well as the session cookie. [Request access](https://lab.nicolasmgioanni.dev/signup) · [Sign in](https://lab.nicolasmgioanni.dev/login) · [Account privacy](https://lab.nicolasmgioanni.dev/privacy)
 
 ## Published studies
 
@@ -17,7 +17,7 @@ Future control evaluations will compare alerts for authorized, simulated activit
 
 ## Visitor entrance
 
-The automatic Cloudflare check and access notice open a minimal Cyber Lab page with sign-in and access-request links. A new visit or refresh runs a fresh admission check. [Visitor entrance](https://lab.nicolasmgioanni.dev/)
+The automatic Cloudflare check and access notice open a minimal Cyber Lab page with sign-in and access-request links. Direct links to sign-in and signup use the same gate. For five minutes after acceptance, refreshes and additional tabs in the same browser can present a fresh proof without repeating the notice. Signing in carries acceptance until that session ends. A revised notice requires fresh acceptance. [Visitor entrance](https://lab.nicolasmgioanni.dev/)
 
 The [Access Notice](https://lab.nicolasmgioanni.dev/access-notice), [Privacy Policy](https://lab.nicolasmgioanni.dev/privacy), [Cookies & Browser Storage](https://lab.nicolasmgioanni.dev/cookies), [Terms & Conditions](https://lab.nicolasmgioanni.dev/terms), [Security & Responsible Disclosure](https://lab.nicolasmgioanni.dev/security), and [AI Disclosure](https://lab.nicolasmgioanni.dev/ai-disclosure) are directly readable. The popup and Access Notice share one text source. A successful acceptance records the displayed policy revision under the lab’s seven-day retention policy.
 

@@ -11,6 +11,19 @@
   const encoder = new TextEncoder();
   const policyPaths = ['/access-notice', '/privacy', '/cookies', '/terms', '/security', '/ai-disclosure'];
   const revision = document.body.dataset.policyRevision;
+  const destination = ['/login','/signup'].includes(location.pathname) ? location.pathname : '/verify';
+  const account = destination !== '/verify';
+  const review = destination === '/login' && location.hash === '#review';
+  const resume = document.body.dataset.resume;
+  let startedAt;
+  // Use native disclosures for keyboard behavior. Closing siblings also covers
+  // browsers that have not implemented mutually exclusive named details.
+  for (const section of notice.querySelectorAll('details')) {
+    section.addEventListener('toggle', () => {
+      if (!section.open) return;
+      for (const other of notice.querySelectorAll('details[open]')) if (other !== section) other.open = false;
+    });
+  }
   let phase = 'checking';
   let pageKey;
   let publicKey;
@@ -22,7 +35,7 @@
   let disposeNavigation;
 
   // Redirects can inherit the original URL fragment. The verification page has no deep links.
-  if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
+  if (location.search || location.hash) history.replaceState(history.state, '', destination + (review ? '#review' : ''));
 
   function discard() {
     phase = 'leaving';
@@ -38,13 +51,13 @@
     const path = location.pathname;
     discard();
     // An expired reader on a policy may finish reading its public, standalone document.
-    const destination = policyPaths.includes(path) ? path + location.hash : '/verify';
-    if (destination === location.pathname + location.search + location.hash) location.reload();
-    else location.replace(destination);
+    const next = policyPaths.includes(path) ? path + location.hash : destination + (review ? '#review' : '');
+    if (next === location.pathname + location.search + location.hash) location.reload();
+    else location.replace(next);
   }
 
   function sessionActive() {
-    if (phase !== 'admitted') return false;
+    if (phase !== 'admitted' || account) return false;
     if (Date.now() < sessionDeadline) return true;
     restart();
     return false;
@@ -144,7 +157,7 @@
       const [turnstile, keys] = await Promise.all([loadWidget(),
         crypto.subtle.generateKey({name:'ECDSA', namedCurve:'P-256'}, false, ['sign','verify'])]);
       if (phase !== 'checking') return;
-      // The private key stays non-exportable in this document's memory, including across the notice.
+      // Persist the non-exportable key only when the user elects to accept.
       pageKey = keys.privateKey;
       const raw = await crypto.subtle.exportKey('raw', keys.publicKey);
       publicKey = base64(raw);
@@ -276,7 +289,8 @@
       const signed = '"@method": POST\n"@target-uri": ' + challenge.target +
         '\n"x-lab-policy-revision": ' + revision + '\n"@signature-params": ' + params;
       const signature = await crypto.subtle.sign({name:'ECDSA', hash:'SHA-256'},pageKey,encoder.encode(signed));
-      const startTime = Date.now();
+      await window.labBrowserSession.rememberVisit(keyId,pageKey);
+      startedAt = Date.now();
       const result = await post('/access/accept', {headers:{
         'Signature-Input': 'lab=' + params, Signature: 'lab=:' + base64(signature) + ':', 'X-Lab-Policy-Revision': revision
       }});
@@ -284,15 +298,33 @@
       if (handleRateLimit(result)) return;
       if (result.status === 409) { restart(); return; }
       if (!result.ok || !result.headers.get('Content-Type')?.startsWith('text/html')) throw Error();
+      if (account) {
+        if (!await resumePage('visit')) throw Error();
+      } else await showPage(result,'visit');
+    } catch {
+      fail('Your admission expired or could not be confirmed. Restart verification to enter.');
+    }
+  }
+
+  async function resumePage(kind) {
+    startedAt = Date.now();
+    const result = await window.labBrowserSession.entry(destination,{},kind);
+    if (!result.ok || result.headers.get('X-Lab-Entry') !== kind) return false;
+    await showPage(result,kind);
+    return true;
+  }
+
+  async function showPage(result,kind) {
       const html = await result.text();
-      if (phase !== 'accepting') return;
+      if (phase === 'leaving') return;
       const page = new DOMParser().parseFromString(html, 'text/html');
       const main = page.querySelector('main');
       const home = main?.firstElementChild;
-      if (!home?.matches('[data-portal-home]') || main.childElementCount !== 1) throw Error();
-      const seconds = Number(result.headers.get('X-Lab-Session-Seconds') || 3600);
+      if (account ? !main?.querySelector('#account-form') :
+          !home?.matches('[data-portal-home]') || main.childElementCount !== 1) throw Error();
+      const seconds = Number(result.headers.get('X-Lab-Session-Seconds'));
       if (!Number.isFinite(seconds) || seconds <= 0) throw Error();
-      sessionDeadline = startTime + Math.min(seconds, 3600) * 1000;
+      sessionDeadline = startedAt + Math.min(seconds, 300) * 1000;
       pageKey = null;
       challenge = null;
       phase = 'admitted';
@@ -301,12 +333,13 @@
       const description = page.querySelector('meta[name="description"]');
       if (description) document.querySelector('meta[name="description"]').content = description.content;
       document.body.replaceWith(document.adoptNode(page.body));
-      disposeNavigation = attachNavigation(main, home, page.title, description?.content);
+      if (account) {
+        document.body.dataset.entry = kind;
+        document.body.dataset.deadline = String(sessionDeadline);
+        document.dispatchEvent(new Event('lab:account-ready'));
+      } else disposeNavigation = attachNavigation(main, home, page.title, description?.content);
       document.dispatchEvent(new Event('lab:admitted'));
-      timer = setTimeout(restart, Math.max(0, sessionDeadline - Date.now()));
-    } catch {
-      fail('Your admission expired or could not be confirmed. Restart verification to enter.');
-    }
+      if (!account) timer = setTimeout(restart, Math.max(0, sessionDeadline - Date.now()));
   }
 
   retry.addEventListener('click', restart);
@@ -325,5 +358,12 @@
   window.addEventListener('pageshow', event => { if (event.persisted) restart(); });
   window.addEventListener('focus', sessionActive);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) sessionActive(); });
-  start();
+  async function openGate() {
+    if (resume === 'visit' || resume === 'session') {
+      try { if (await resumePage(resume)) return; }
+      catch { /* A missing browser key never grants access. Start a new check. */ }
+    }
+    if (phase === 'checking') start();
+  }
+  openGate();
 })();

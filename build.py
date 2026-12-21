@@ -11,9 +11,9 @@ SITE = ROOT / 'site'
 def render_page(content, destination, title, description, values, kind):
     shell = (ROOT / 'shell.html').read_text()
     is_entry = kind == 'entry'
-    scripts = {'entry': ['admission'], 'signup': ['accounts'], 'login': ['session', 'accounts'],
+    scripts = {'entry': ['session', 'accounts', 'admission'], 'signup': ['accounts'], 'login': ['session', 'accounts'],
                'dashboard': ['session', 'private'], 'review': ['session', 'private', 'review'],
-               'private-shell': ['session', 'private', 'review']}
+               'private-shell': ['session', 'private', 'review', 'dashboard']}
     private = kind in ('dashboard', 'review', 'private-shell')
     routes = [('/', 'Home')] + ([('/dashboard', 'Dashboard')] if private else
                                 [('/login', 'Sign in'), ('/signup', 'Request access')])

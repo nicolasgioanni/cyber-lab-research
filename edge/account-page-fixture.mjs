@@ -76,7 +76,7 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
     render(_host,config) { widget = config; return ++checks; },
     remove() { widget = undefined; }
   };
-  window.labBrowserSession = {createLoginKey:async () => 'synthetic public key'};
+  window.labBrowserSession = {entry:(path,options)=>{calls.push({path,payload:JSON.parse(options.body)});return respond(path,JSON.parse(options.body));},createLoginKey:async () => 'synthetic public key'};
   class PublicKeyCredential {
     static parseCreationOptionsFromJSON(options) { return options; }
     static parseRequestOptionsFromJSON(options) { return options; }

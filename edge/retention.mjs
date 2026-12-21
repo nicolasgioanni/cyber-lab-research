@@ -18,6 +18,13 @@ export default {
       db.prepare('DELETE FROM account_decisions WHERE at<=?').bind(now - 30 * 86400),
       db.prepare('DELETE FROM account_review_log WHERE at<=?').bind(now - 90 * 86400)
     ]);
+    const monitoring = await db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE type='table' AND name='monitor_collector'").first();
+    if (monitoring) await db.batch([
+      // Access and sample purges also remove stream pointers through foreign keys.
+      db.prepare('DELETE FROM monitor_collector WHERE expires_at<=?').bind(now),
+      db.prepare('DELETE FROM monitor_incidents WHERE resolved<=?').bind(now - 7 * 86400),
+      db.prepare('DELETE FROM monitor_test WHERE requested_at<=?').bind(now - 900)
+    ]);
     // Only the scheduler writes this marker, after every enabled cleanup has succeeded.
     // An older Pages release may not have installed the observability tables yet.
     const telemetry = await db.prepare("SELECT 1 AS ready FROM sqlite_master WHERE type='table' AND name='retention_health'").first();

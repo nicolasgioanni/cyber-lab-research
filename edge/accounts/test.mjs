@@ -4,13 +4,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { Database } from '../local-db.mjs';
-import { accountApi, lookupSessionBinding, pruneAccounts, issueSessionChallenge } from './accounts.mjs';
+import { deviceSignals, accountApi, lookupSessionBinding, pruneAccounts, issueSessionChallenge } from './accounts.mjs';
 
 const host = 'lab.nicolasmgioanni.dev', origin = 'https://' + host;
 const revision = 'test.revision';
 const bytes = value => Buffer.from(value).toString('base64url');
 const sha = value => createHash('sha256').update(value).digest();
-const schema = readFileSync(new URL('../account-schema.sql',import.meta.url),'utf8');
+const schema = ['account-schema.sql','schema.sql'].map(name =>
+  readFileSync(new URL('../' + name,import.meta.url),'utf8')).join('\n');
 
 function browserKey() {
   const pair = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
@@ -47,7 +48,7 @@ function authenticator() {
   };
 }
 
-function harness(onLogout) {
+function harness(onLogout, policy=revision, service={accountApi, lookupSessionBinding, issueSessionChallenge}) {
   const db = new Database(), browser = browserKey();
   db.engine.exec(schema);
   const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret'};
@@ -57,22 +58,26 @@ function harness(onLogout) {
     const action = init.body.get('response').split('.')[0];
     return Response.json({success:true,hostname:host,action});
   };
-  async function post(route, data, cookies = '', rev = revision, extra = {}) {
+  async function post(route, data, cookies = '', rev = policy, extra = {}) {
     const request = new Request(origin + '/api/accounts/' + route,{method:'POST',
       headers:{origin,'Content-Type':'application/json',cookie:cookies,...extra},body:JSON.stringify(data)});
-    const result = await accountApi(request,env,provider,rev,onLogout);
+    if (env.testDevice) {
+      request.cf = structuredClone(env.testDevice.cf);
+      request.headers.set('CF-Connecting-IP',env.testDevice.ip);
+    }
+    const result = await service.accountApi(request,env,provider,rev,onLogout);
     assert.match(result.headers.get('cache-control'),/no-store/);
     const keys = result.headers.getSetCookie().filter(c => !c.includes('Max-Age=0;'));
     for (const key of keys) assert.match(key,/; Secure; HttpOnly; SameSite=Strict$/);
     return {headers:result.headers,status:result.status,body:result.status === 204 ? null : await result.json(),cookie:keys.map(c => c.split(';')[0]).join('; ')};
   }
   function start(kind, other = {}) {
-    return post(kind + '/options',{label:'Example Researcher',publicKey:browser.publicKey,policyRevision:revision,token:'lab_' + kind + '.' + randomUUID(),...other});
+    return post(kind + '/options',{label:'Example Researcher',publicKey:browser.publicKey,policyRevision:policy,token:'lab_' + kind + '.' + randomUUID(),...other});
   }
-  const binding = cookie => lookupSessionBinding(new Request(origin + '/dashboard',{headers:{cookie}}),env);
+  const binding = cookie => service.lookupSessionBinding(new Request(origin + '/dashboard',{headers:{cookie}}),env,policy);
   async function challenge(cookie) {
-    return issueSessionChallenge(new Request(origin + '/api/session/challenge',{method:'POST',
-      headers:{cookie,origin,'Content-Type':'application/json'},body:'{}'}),env);
+    return service.issueSessionChallenge(new Request(origin + '/api/session/challenge',{method:'POST',
+      headers:{cookie,origin,'Content-Type':'application/json'},body:'{}'}),env,policy);
   }
   return {db,env,post,start,binding,challenge,browser};
 }
@@ -117,7 +122,7 @@ test('verified registration is pending; only an approved passkey can open a sess
   assert.ok(Math.abs(Date.now()/1000 - principal.authenticatedAt) < 5);
   assert.equal(principal.sessionDigest,sha(member.cookie.split('=')[1]).toString('base64url'));
   assert.equal(await h.binding(member.cookie + '; ' + member.cookie),null);
-  assert.equal(await lookupSessionBinding(new Request('https://example.org/',{headers:{cookie:member.cookie}}),h.env),null);
+  assert.equal(await lookupSessionBinding(new Request('https://example.org/',{headers:{cookie:member.cookie}}),h.env,revision),null);
   assert.equal((await signIn(h,auth,handle,1)).status,403);
   h.db.engine.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
   assert.equal(await h.binding(member.cookie),null);
@@ -175,7 +180,7 @@ test('cookie and policy are bound to one challenge; stale, expired, duplicated o
 test('owner transitions, session expiry, logout and retention',async () => {
   let logouts = 0;
   const h = harness(() => { logouts++; }), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  h.db.engine.prepare("INSERT INTO account_owner(account_id,singleton) VALUES(?,1)").run(id);
   const first = await signIn(h,auth,handle,1);
   const unsigned = await h.post('logout',{},first.cookie);
   assert.equal(unsigned.status,401);
@@ -208,7 +213,7 @@ test('owner transitions, session expiry, logout and retention',async () => {
 
 test('synchronized passkeys with a zero counter, session rotation, decision audit and recovery retention',async () => {
   const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  h.db.engine.prepare("INSERT INTO account_owner(account_id,singleton) VALUES(?,1)").run(id);
   const first = await signIn(h,auth,handle,0);
   assert.equal(first.status,200);
   const start = await h.start('login');
@@ -248,7 +253,7 @@ test('options handle two simultaneous tabs and cap abandoned cookies and cleanup
 
 test('a concurrent sign-in that loses a counter race preserves the other active sessions', {timeout:5000}, async () => {
   const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  h.db.engine.prepare("INSERT INTO account_owner(account_id,singleton) VALUES(?,1)").run(id);
   for (let count=1; count<=10; count++) assert.equal((await signIn(h,auth,handle,count)).status,200);
   const logins=await Promise.all([h.start('login'),h.start('login')]);
   // Both genuine assertions read the same previous counter. Commit their independent
@@ -306,7 +311,7 @@ test('bound sessions use original sign-in until activity and passive challenges 
   const h=harness(), auth=authenticator();
   h.db.engine.function('unixepoch',()=>now);
   const {id,handle}=await makeAccount(h,auth);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  h.db.engine.prepare("INSERT INTO account_owner(account_id,singleton) VALUES(?,1)").run(id);
   const first=await signIn(h,auth,handle,1);
   const firstBinding=await h.binding(first.cookie);
   assert.equal(firstBinding.authenticatedAt,now);
@@ -331,4 +336,200 @@ test('bound sessions use original sign-in until activity and passive challenges 
   assert.equal((await h.challenge(second.cookie)).status,401);
   await pruneAccounts(h.db);
   assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_session_activity').get().n,0);
+});
+
+test('one guest approval survives failure, admits a single session, then permits a fresh review',async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const sql=h.db.engine;
+  const approve = () => sql.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const status = () => sql.prepare("SELECT status FROM account_requests WHERE id=?").get(id).status;
+  const tickets = () => sql.prepare('SELECT COUNT(*) n FROM guest_session_tickets').get().n;
+  approve();
+  assert.equal((await signIn(h,auth,handle,0,1)).status,403);
+  assert.equal(tickets(),1);
+  const pair=await Promise.all([signIn(h,auth,handle,0),signIn(h,auth,handle,0)]);
+  assert.deepEqual(pair.map(r=>r.status).sort(),[200,403]);
+  assert.equal(tickets(),0);
+  assert.equal(status(),'active');
+  const guest=pair.find(r=>r.status===200);
+  const binding=await h.binding(guest.cookie);
+  assert.ok(binding);
+  assert.equal((await signIn(h,auth,handle,0)).status,403);
+  assert.equal((await h.binding(guest.cookie)).sessionDigest,binding.sessionDigest);
+  // A stale browser registration must get a new approval after either deadline.
+  sql.prepare('UPDATE account_sessions SET authenticated_at=unixepoch()-301 WHERE digest=?').run(binding.sessionDigest);
+  assert.equal((await signIn(h,auth,handle,0,1)).status,403);
+  assert.equal(status(),'active');
+  const queue=await signIn(h,auth,handle,0);
+  assert.equal(queue.status,403);
+  assert.equal(queue.body.code,'renewal_requested');
+  assert.equal(queue.cookie,'');
+  assert.equal(status(),'pending');
+  assert.equal((await signIn(h,auth,handle,0)).status,403);
+  approve();
+  const next=await signIn(h,auth,handle,0);
+  assert.equal(next.status,200);
+  assert.equal(await h.binding(guest.cookie),null);
+  const proof = await (await h.challenge(next.cookie)).json();
+  const signed=h.browser.headers(proof.nonce,'POST','/api/accounts/logout','{}');
+  assert.equal((await h.post('logout',{},next.cookie,revision,signed)).status,204);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+  assert.equal(status(),'pending');
+  sql.prepare("UPDATE account_requests SET status='denied' WHERE id=?").run(id);
+  assert.equal((await signIn(h,auth,handle,0)).status,403);
+  assert.equal(status(),'denied');
+});
+
+test('historical active guests, unbound sessions and stale policy challenges require new approval or admission',async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const db=h.db.engine;
+  db.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  db.exec('DELETE FROM guest_session_tickets');
+  db.exec(schema);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+  db.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const start=await h.start('login');
+  const stale=await h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie,'changed');
+  assert.equal(stale.status,409);
+  const login=await signIn(h,auth,handle,0);
+  const request=new Request(origin+'/dashboard',{headers:{cookie:login.cookie}});
+  assert.ok(await lookupSessionBinding(request,h.env,revision));
+  assert.equal(await lookupSessionBinding(request,h.env,'changed'),null);
+  assert.equal(await lookupSessionBinding(request,h.env),null);
+  db.exec('DELETE FROM account_session_revision');
+  assert.equal(await h.binding(login.cookie),null);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+});
+
+function device(letter='a',ip='192.0.2.1') {
+  return {ip,cf:{tlsClientAuth:{certPresented:'1',certVerified:'SUCCESS',certRevoked:'0',
+    certFingerprintSHA256:letter.repeat(64)}}};
+}
+
+test('only edge-verified TLS identities and usable network signals qualify',async () => {
+  const mac=device(), req=new Request(origin+'/login',{headers:{
+    'CF-Connecting-IP':mac.ip,'X-Client-Cert':mac.cf.tlsClientAuth.certFingerprintSHA256,
+    'CF-Client-Cert-Sha256':mac.cf.tlsClientAuth.certFingerprintSHA256}});
+  assert.equal((await deviceSignals(req)).fingerprint,null);
+  req.cf=mac.cf;
+  assert.equal((await deviceSignals(req)).fingerprint,'a'.repeat(64));
+  for (const [field,bad] of [['certPresented','0'],['certVerified','NONE'],['certRevoked','1'],
+      ['certFingerprintSHA256','abc'],['certRevoked',undefined]]) {
+    req.cf={tlsClientAuth:{...mac.cf.tlsClientAuth,[field]:bad}};
+    assert.equal((await deviceSignals(req)).fingerprint,null);
+  }
+  req.cf=mac.cf;
+  for (const ip of ['unknown','1.2.3','::z','192.0.2.1, 192.0.2.2','256.0.2.3','']) {
+    req.headers.set('CF-Connecting-IP',ip);
+    assert.equal((await deviceSignals(req)).network,null);
+  }
+  req.headers.set('CF-Connecting-IP','2001:db8::123');
+  assert.ok((await deviceSignals(req)).network);
+  req.headers.set('CF-Worker','service.example');
+  assert.equal((await deviceSignals(req)).fingerprint,null);
+});
+
+test('packaged worker stages two enrollments, rejects third device and network handoff, then revokes atomically',async t => {
+  const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
+  const {join}=await import('node:path'), {tmpdir}=await import('node:os');
+  const {pathToFileURL,fileURLToPath}=await import('node:url');
+  const {execFileSync}=await import('node:child_process');
+  const {localAdmissionLimiter}=await import('../local-limiter.mjs');
+  const temp=mkdtempSync(join(tmpdir(),'lab-owner-'));
+  t.after(()=>rmSync(temp,{recursive:true,force:true}));
+  execFileSync('python3',['edge/package.py',temp],{cwd:fileURLToPath(new URL('../../',import.meta.url))});
+  writeFileSync(join(temp,'worker.mjs'),readFileSync(join(temp,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,LabAccounts};');
+  const {handle:request, POLICY_REVISION:rev, LabAccounts}=await import(pathToFileURL(join(temp,'worker.mjs')));
+  const h=harness(undefined,rev,LabAccounts), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const db=h.db.engine, env=h.env;
+  env.LAB_ADMISSION_LIMITER=localAdmissionLimiter();
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(id);
+  const enroll=(slot,letter)=>db.prepare('INSERT INTO owner_devices(slot,fingerprint) VALUES(?,?)').run(slot,letter.repeat(64));
+  const enforce=()=>db.exec("UPDATE owner_device_policy SET mode='enforced'");
+  const check='/api/review/device-check', revoke='/api/review/devices/revoke', queue='/api/review/requests';
+  const send=async(session,path,value)=>{
+    const challenge=await (await h.challenge(session.cookie)).json();
+    const method=value?'POST':'GET',body=value?JSON.stringify(value):undefined;
+    const headers={'CF-Connecting-IP':env.testDevice.ip,Origin:origin,Cookie:session.cookie,
+      'Content-Type':'application/json',...h.browser.headers(challenge.nonce,method,path,body||'')};
+    const req=new Request(origin+path,{method,body,headers});
+    req.cf=env.testDevice.cf;
+    return request(req,env);
+  };
+  const login=async letter=>{
+    env.testDevice=device(letter);
+    return signIn(h,auth,handle,0);
+  };
+  const ready=async letter=>{
+    const session=await login(letter);
+    assert.equal(session.status,200);
+    return session;
+  };
+  assert.throws(enforce);
+  enroll('mac','a'); enroll('iphone','b');
+  assert.throws(()=>enroll('other','c'));
+  assert.throws(()=>enroll('mac','c'));
+  const staged=await ready('a');
+  assert.deepEqual(await (await send(staged,check)).json(),
+    {mode:'staged',network:true,current:'mac',devices:['iphone','mac'],signal:'verified'});
+  assert.throws(enforce);
+  assert.equal((await send(staged,revoke,{slot:'iphone'})).status,409);
+  const phoneBefore=await ready('b');
+  assert.equal((await (await send(phoneBefore,check)).json()).current,'iphone');
+  enforce();
+  assert.equal((await h.challenge(staged.cookie)).status,401);
+  assert.equal((await h.challenge(phoneBefore.cookie)).status,401);
+  assert.equal((await login('c')).status,403);
+  env.testDevice=device('b');
+  const stale=await h.start('login');
+  env.testDevice.ip='192.0.2.2';
+  assert.equal((await h.post('login/verify',{credential:auth.login(stale.body,handle,0)},stale.cookie)).status,403);
+  const moved=await ready('b'), otherProfile=await ready('b'), late=await h.start('login');
+  assert.equal((await send(moved,queue)).status,200);
+  env.testDevice.ip='2001:db8::100';
+  assert.equal((await send(moved,queue)).status,401);
+  assert.equal((await h.challenge(moved.cookie)).status,401);
+  assert.equal((await h.challenge(otherProfile.cookie)).status,401);
+  assert.equal(db.prepare("SELECT count(*) n FROM access_events WHERE event='owner_network_changed' AND ip='2001:db8::100'").get().n,1);
+  env.testDevice=device('b');
+  assert.equal((await h.post('login/verify',{credential:auth.login(late.body,handle,0)},late.cookie)).status,403);
+  const mismatch=await ready('b');
+  env.testDevice=device('a');
+  assert.equal((await send(mismatch,'/api/session/activity',{})).status,401);
+  const phone=await ready('b'), mac=await ready('a');
+  assert.equal((await send(mac,revoke,{slot:'mac'})).status,409);
+  const opts=await (await send(mac,revoke,{slot:'iphone'})).json();
+  assert.equal(opts.userVerification,'required');
+  const confirmation={slot:'iphone',challenge:opts.challenge,credential:auth.login(opts,handle,0)};
+  assert.equal((await send(mac,revoke,{...confirmation,credential:auth.login(opts,handle,0,1)})).status,400);
+  assert.equal((await send(mac,revoke,confirmation)).status,200);
+  assert.equal((await send(mac,revoke,confirmation)).status,409);
+  assert.equal((await h.challenge(phone.cookie)).status,401);
+  assert.equal((await send(mac,queue)).status,200);
+  assert.equal((await login('b')).status,403);
+  assert.equal((await login('c')).status,403);
+  enroll('iphone','c');
+  assert.equal((await login('c')).status,200);
+});
+
+test('grant and session cleanup follows assignment, transfer and removal of the owner seat', async () => {
+  const h=harness(), left=authenticator(), right=authenticator();
+  const a=await makeAccount(h,left), b=await makeAccount(h,right);
+  const db=h.db.engine;
+  db.exec("UPDATE account_requests SET status='active'");
+  const tickets=()=>db.prepare('SELECT account_id FROM guest_session_tickets').all().map(r=>r.account_id);
+  assert.equal(tickets().length,2);
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(a.id);
+  assert.deepEqual(tickets(),[b.id]);
+  const old=await signIn(h,left,a.handle,0);
+  db.prepare('UPDATE account_owner SET account_id=? WHERE singleton=1').run(b.id);
+  assert.equal(await h.binding(old.cookie),null);
+  assert.deepEqual(tickets(),[]);
+  assert.equal((await signIn(h,left,a.handle,0)).body.code,'renewal_requested');
+  const current=await signIn(h,right,b.handle,0);
+  assert.equal(current.status,200);
+  db.exec('DELETE FROM account_owner');
+  assert.equal(await h.binding(current.cookie),null);
+  assert.equal((await signIn(h,right,b.handle,0)).body.code,'renewal_requested');
+  assert.deepEqual(tickets(),[]);
 });

@@ -51,7 +51,7 @@ function privatePage() {
   };
 }
 
-test('the private shell requires a verified GET and rechecks the visible private path each minute', async () => {
+test('the private shell requires a verified GET and rechecks the visible private path within 30 seconds', async () => {
   const ui = privatePage();
   assert.equal(ui.calls.length, 1);
   const {path, options} = ui.calls[0];
@@ -60,7 +60,7 @@ test('the private shell requires a verified GET and rechecks the visible private
   assert.equal(ui.body.content,'Neutral session check');
   ui.calls[0].resolve(allowed());
   await flush();
-  const interval = [...ui.timers.values()].find(item => item.ms === 60000);
+  const interval = [...ui.timers.values()].find(item => item.ms === 20000);
   assert.ok(interval);
   assert.equal(ui.body.content,'Private review queue');
   interval.fn();
@@ -159,7 +159,7 @@ test('returning from sleep cannot turn stale input into a new activity report',a
 test('late signed reads cannot resurrect private contents after the idle deadline',async()=>{
   const ui=privatePage();
   ui.calls[0].resolve(allowed(90)); await flush();
-  const periodic=[...ui.timers.values()].find(item=>item.ms===60000);
+  const periodic=[...ui.timers.values()].find(item=>item.ms===20000);
   periodic.fn();
   ui.advance(90000);
   const idle=[...ui.timers.values()].find(item=>item.ms===90000);
@@ -185,7 +185,7 @@ test('a transient liveness failure clears private contents and offers an in-plac
     const ui = privatePage();
     ui.calls[0].resolve(allowed());
     await flush();
-    const interval = [...ui.timers.values()].find(item=>item.ms===60000);
+    const interval = [...ui.timers.values()].find(item=>item.ms===20000);
     interval.fn();
     if (reply) ui.calls[1].resolve(reply);
     else ui.calls[1].reject(new TypeError('offline'));
