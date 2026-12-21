@@ -66,7 +66,7 @@ async function registerActivity(request,db,binding,body) {
 async function privateRoute(request,env,path) {
   const doc = path === '/dashboard' || path === '/review';
   const bareDocument = doc && !request.headers.has('X-Lab-Nonce') && !request.headers.has('X-Lab-Signature');
-  const principal = await LabAccounts.lookupSessionBinding(request,env);
+  const principal = await LabAccounts.lookupSessionBinding(request,env,POLICY_REVISION);
   if (!principal) {
     if (!doc && path !== SESSION_ACTIVITY && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return bareDocument ? redirect(path === '/review' ? '/login#review' : '/login') : sessionEnded();
@@ -80,6 +80,7 @@ async function privateRoute(request,env,path) {
     if (path !== SESSION_ACTIVITY && request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
     return reviewJson({error:'Confirm this browser session to continue.'},401);
   }
+  if (!await LabAccounts.checkOwnerDevice(request,db,principal)) return sessionEnded();
   if (path === SESSION_ACTIVITY) return registerActivity(request,db,principal,verifiedBody);
   const ownerArgs = [principal.id,principal.sessionDigest];
   const session = await db.prepare(`SELECT s.remaining,${FRESH_OWNER_SIGN_IN} AS fresh,
@@ -97,6 +98,18 @@ async function privateRoute(request,env,path) {
     return response('Forbidden',403,{'Vary':'Cookie'});
   }
   if (path === '/review') return documentResponse(DOCUMENTS[path],request.method,viewHeaders);
+  if (path === '/api/review/monitor') return ownerMonitor(request,env,ownerArgs);
+  if (path === '/api/review/device-check') {
+    if (new URL(request.url).search) return reviewJson({error:'Invalid diagnostic request.'},400);
+    if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
+    return ownerDeviceCheck(request,db,ownerArgs);
+  }
+  if (path === REVOKE_DEVICE) {
+    const result = await revokeOwnerDevice(request,db,ownerArgs,session,verifiedBody);
+    if (result.status >= 400 && result.status < 500)
+      await recordAccountEvent(db,request,'owner_confirmation_failed',path,Math.floor(Date.now()/1000));
+    return result;
+  }
   if (path === REVIEW_SUMMARY) {
     if (new URL(request.url).search) return reviewJson({error:'Invalid summary request.'},400);
     if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
@@ -183,4 +196,75 @@ async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedB
   const current = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
   if (!current?.fresh) return reauthenticate();
   return reviewJson({error:'Access changed or the request expired. Reload the queue.'},409);
+}
+
+// Only the owner sees this readiness report. Certification requires a fresh
+// login bound to the same enrollment and network. Return no raw identifiers.
+async function ownerDeviceCheck(request,db,ownerArgs) {
+  const {fingerprint,network} = await LabAccounts.deviceSignals(request);
+  if (fingerprint) {
+    await db.prepare(`UPDATE owner_devices SET verified_at=unixepoch()
+      WHERE fingerprint=? AND EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN})
+      AND EXISTS (SELECT 1 FROM owner_session_context
+        WHERE session_digest=? AND fingerprint=? AND network=?)
+      AND EXISTS (SELECT 1 FROM owner_device_policy WHERE mode='staged')`)
+      .bind(fingerprint,...ownerArgs,ownerArgs[1],fingerprint,network).run();
+  }
+  const {results} = await db.prepare(`SELECT p.mode,d.slot,
+      (d.fingerprint=ctx.fingerprint AND d.fingerprint=? AND ctx.network=?) AS current
+    FROM owner_device_policy p LEFT JOIN owner_devices d ON 1
+    LEFT JOIN owner_session_context ctx ON ctx.session_digest=?
+    WHERE p.singleton=1 AND EXISTS (${OWNER_SESSION}) ORDER BY d.slot`)
+    .bind(fingerprint,network,ownerArgs[1],...ownerArgs).all();
+  if (!results.length) return sessionEnded();
+  return reviewJson({mode:results[0].mode,current:results.find(r=>r.current)?.slot || null,
+    signal:fingerprint ? 'verified' : 'unavailable',network:Boolean(network),
+    devices:results.map(r=>r.slot).filter(Boolean)});
+}
+
+async function revokeOwnerDevice(request,db,ownerArgs,session,body) {
+  const invalid = () => reviewJson({error:'Invalid device confirmation.'},400);
+  const stale = () => reviewJson({error:'Check your devices and try again.'},409);
+  if (!session.fresh) return reviewJson({error:'Sign in again before revoking access.',reauthenticate:true},401);
+  if (!body.length || body.length>32768 || !/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || ''))
+    return invalid();
+  let input;
+  try { input = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body)); } catch { return invalid(); }
+  if (!['mac','iphone'].includes(input?.slot)) return invalid();
+  const [actor,digest] = ownerArgs;
+  const allowed = `${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN} AND EXISTS (
+    SELECT 1 FROM owner_session_context ctx JOIN owner_device_policy p ON p.mode='enforced'
+    JOIN owner_devices caller ON caller.fingerprint=ctx.fingerprint
+    WHERE ctx.session_digest=s.digest AND caller.slot<>?)`;
+  const args = [...ownerArgs,input.slot];
+  const key = await db.prepare(`SELECT credential_id,user_handle,public_key,counter FROM account_requests
+    WHERE id=? AND EXISTS (${allowed})`).bind(actor,...args).first();
+  if (!key) return stale();
+  if (!Object.hasOwn(input,'challenge') && !Object.hasOwn(input,'credential')) {
+    const options = await LabAccounts.ownerDecisionOptions(key.credential_id);
+    const result = await db.batch([
+      db.prepare('DELETE FROM owner_revoke_challenges WHERE expires_at<=unixepoch()'),
+      db.prepare(`INSERT INTO owner_revoke_challenges(challenge,session_digest,target,expires_at)
+        SELECT ?,?,fingerprint,unixepoch()+120 FROM owner_devices WHERE slot=?
+        AND EXISTS (${allowed}) AND (SELECT count(*) FROM owner_revoke_challenges WHERE session_digest=?)<8`)
+        .bind(options.challenge,digest,input.slot,...args,digest)
+    ]);
+    return result[1].meta.changes ? reviewJson(options) : stale();
+  }
+  if (typeof input.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.challenge) || !input.credential)
+    return invalid();
+  const counter = await LabAccounts.ownerDecisionCounter(key,input.credential,input.challenge);
+  if (counter === null) return invalid();
+  // A successful deletion invalidates pending proofs for that fingerprint
+  // and every session bound to it, including in other tabs.
+  const result = await db.batch([
+    db.prepare(`DELETE FROM owner_devices WHERE slot=?
+      AND fingerprint IN (SELECT target FROM owner_revoke_challenges
+        WHERE challenge=? AND session_digest=? AND expires_at>unixepoch())
+      AND EXISTS (${allowed} AND r.credential_id=? AND r.public_key=? AND r.counter=?)`)
+      .bind(input.slot,input.challenge,digest,...args,key.credential_id,key.public_key,key.counter),
+    db.prepare('UPDATE account_requests SET counter=? WHERE id=? AND credential_id=? AND counter=?')
+      .bind(counter,actor,key.credential_id,key.counter),
+  ]);
+  return result[0].meta.changes ? reviewJson({revoked:input.slot}) : stale();
 }

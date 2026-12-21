@@ -16,7 +16,7 @@ SITE = ROOT / "site"
 # Only files in this list may be served before admission. Dependency order matters:
 # styles reference the fingerprinted font, then HTML references the final styles.
 ASSETS = ("OFL.txt", "portfolio-LICENSE.txt", "lab-mark.png", "space-grotesk-latin.woff2",
-          "theme.js", "admission.js", "accounts.js", "session.js", "private.js", "review.js", "portfolio-tokens.css", "portfolio.css", "portal.css")
+          "theme.js", "admission.js", "accounts.js", "session.js", "private.js", "review.js", "dashboard.js", "portfolio-tokens.css", "portfolio.css", "portal.css")
 CSS_URL = re.compile(r"""url\(\s*(["']?)([^)'"]+)\1\s*\)""")
 HTML_ASSET = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])((?:\./|/)?assets/[^"']+)\2""")
 RELEASE_HASH = re.compile(r"\.[0-9a-f]{16}(?=\.[^.]+$)")
@@ -100,7 +100,7 @@ def package(output):
         (output / filename).write_bytes(data)
 
     schema = []
-    for filename in ("account-schema.sql", "schema.sql"):
+    for filename in ("account-schema.sql", "schema.sql", "monitor-schema.sql"):
         statement = ""
         for line in (ROOT / "edge" / filename).read_text().splitlines(keepends=True):
             statement += line
@@ -115,7 +115,7 @@ def package(output):
         if source.count(marker) != 1:
             raise ValueError(f"Worker pack marker missing or ambiguous: {name}")
         source = source.replace(marker, json.dumps(value, ensure_ascii=True))
-    for marker, filename in [("ACCOUNTS_CODE", "accounts/worker.bundle.js"), ("REVIEW_CODE", "review.mjs")]:
+    for marker, filename in [("ACCOUNTS_CODE", "accounts/worker.bundle.js"), ("REVIEW_CODE", "review.mjs"), ("ENTRY_CODE", "entry.mjs"), ("MONITOR_CODE", "monitor.mjs"), ("DASHBOARD_CODE","dashboard.mjs")]:
         placeholder = f"/* PACK:{marker} */"
         if source.count(placeholder) != 1:
             raise ValueError(f"Expected one {marker} insertion")

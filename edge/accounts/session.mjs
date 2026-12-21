@@ -52,7 +52,7 @@ async function requestBody(request) {
 
 // Returns the authenticated body bytes for the handler. Never let a parsed body,
 // normalized query or a different request method substitute for the signed bytes.
-export async function consumeSessionProof(request, db, binding) {
+export async function consumeSessionProof(request, db, binding, visitRevision) {
   const nonce = request.headers.get('X-Lab-Nonce') || '';
   const signature = request.headers.get('X-Lab-Signature') || '';
   const fields = /^(\d{10})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/.exec(nonce);
@@ -67,9 +67,20 @@ export async function consumeSessionProof(request, db, binding) {
   const body = await requestBody(request);
   if (body === null) return null;
   const bodyDigest = hex(await crypto.subtle.digest('SHA-256',body));
-  const message = JSON.stringify(['lab-session-v1',nonce,request.method,request.url,bodyDigest]);
+  const message = JSON.stringify([visitRevision === undefined ? 'lab-session-v1' : 'lab-visit-v1',nonce,request.method,request.url,bodyDigest]);
   const key = await crypto.subtle.importKey('raw',raw64(binding.publicKey),signingAlgorithm,false,['verify']);
   if (!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,raw64(signature),encoder.encode(message))) return null;
+  if (visitRevision !== undefined) {
+    if (!visitRevision) return null;
+    const result = await db.prepare(`INSERT OR IGNORE INTO visit_used_proofs(grant_digest,nonce,expires_at)
+      SELECT v.grant_digest,?,? FROM visit_bindings v
+      JOIN admission_grants g ON v.grant_digest=g.digest
+      JOIN admission_proofs p ON p.grant_digest=g.digest
+      WHERE g.digest=? AND p.key_id=? AND v.revision=?
+        AND g.stage='accepted' AND g.expires>unixepoch() AND ?>unixepoch()`)
+      .bind(nonce,expiry,binding.sessionDigest,binding.keyId,visitRevision,expiry).run();
+    return result.meta.changes === 1 ? body : null;
+  }
   const results = await db.batch([
     db.prepare('DELETE FROM account_used_proofs WHERE session_digest=? AND expires_at<=unixepoch()').bind(binding.sessionDigest),
     db.prepare('INSERT OR IGNORE INTO account_used_proofs(session_digest,nonce,expires_at)' +

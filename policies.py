@@ -5,8 +5,8 @@ from html import escape
 import json
 
 
-EFFECTIVE_DATE = "2026-12-11"
-DATE_LABEL = "December 11, 2026"
+EFFECTIVE_DATE = "2026-12-21"
+DATE_LABEL = "December 21, 2026"
 # The same document can be read inside an admitted visit, where provider-injected
 # decoder scripts do not run. Keep the published reporting link usable in both views.
 CONTACT = '<!--email_off--><a href="mailto:ngioanni@uw.edu">ngioanni@uw.edu</a><!--/email_off-->'
@@ -19,27 +19,28 @@ GH_PRIVACY = '<a href="https://docs.github.com/en/site-policy/privacy-policies/g
 GH_TERMS = '<a href="https://docs.github.com/en/site-policy/github-terms/github-terms-of-service">GitHub Terms of Service</a>'
 GH_AUP = '<a href="https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies">GitHub Acceptable Use Policies</a>'
 
-NOTICE_INTRO = "Nicolas Gioanni operates Cyber Lab and monitors access to this site."
+NOTICE_INTRO = "This system is monitored. By entering, you authorize security logging and review of your activity. Do not submit sensitive information."
 NOTICE_SECTIONS = (
-    ("Permitted use", "You may enter the portal, sign in to your approved account, or request access for yourself. Testing the live lab or a connected service requires separate written authorization."),
-    ("Security monitoring", 'Cloudflare processes connection and browser signals before you accept. The lab logs the time, IP address, estimated country, route category, access decision, shortened browser user-agent and, on acceptance, the policy revision. Active lab logs have a seven-day retention policy. <a href="/privacy">Privacy Policy</a>'),
-    ("Browser session", 'An essential cookie connects this notice to the browser check for up to ten minutes. Accepting or declining clears it. Refreshing the portal or opening it in a new tab starts a fresh check. A theme choice is saved in your browser. <a href="/cookies">Cookies &amp; Browser Storage</a>'),
-    ("Private dashboard", 'If you request dashboard access, the lab records your account label and passkey registration. The operator reviews each request. Signing in to the dashboard requires an approved passkey. The <a href="/privacy">Privacy Policy</a> explains what is stored and for how long.'),
+    ("Permitted use", "Nicolas Gioanni operates this independent lab. Use only the pages and account assigned to you. Testing live systems requires separate written permission. The operator may suspend or revoke access."),
+    ("Security monitoring", 'Cloudflare checks your connection before acceptance. The lab may record your IP address, estimated country, time, route category, access decision, shortened browser identifier and accepted policy revision. Detailed access logs expire after seven days or sooner. <a href="/privacy">Privacy Policy</a>'),
+    ("Browser session", 'An essential cookie and browser key let this browser reuse acceptance for five minutes or while signed in. New terms require a new decision. <a href="/cookies">Cookies &amp; Browser Storage</a>'),
+    ("Private dashboard", "Access requires an approved passkey. Each guest approval permits one session. The dashboard locks after five minutes of inactivity and sessions last at most one hour."),
 )
-NOTICE_DECLINE = "Select Decline to leave the portal. You can read the policies independently."
+NOTICE_DECLINE = "Decline to leave. You can read the policies without entering. Your rights under applicable law remain in effect."
 NOTICE_AGREEMENT = 'By selecting Accept and enter, you agree to the <a href="/terms">Terms &amp; Conditions</a> and acknowledge the <a href="/access-notice">Access Notice</a>.'
 
 
 def notice_html(*, dialog=True):
     """Render the same visitor-facing text in the popup and on its own page."""
     intro = ' class="project-skill-dialog__summary" id="notice-intro"' if dialog else ""
-    section = ' class="project-skill-dialog__details"' if dialog else ""
-    heading = ' class="project-skill-dialog__details-title"' if dialog else ""
     parts = [f"<p{intro}>{NOTICE_INTRO}</p>"]
-    for title, copy in NOTICE_SECTIONS:
-        parts.append(f"<section{section}><h2{heading}>{title}</h2><p>{copy}</p></section>")
-    agreement = "" if dialog else f"<p>{NOTICE_AGREEMENT}</p>"
-    parts.append(f"<section{section}><h2{heading}>Your choice</h2><p>{NOTICE_DECLINE}</p>{agreement}</section>")
+    for title, copy in (*NOTICE_SECTIONS, ("Your choice", NOTICE_DECLINE)):
+        if dialog:
+            parts.append(f'<details name="notice" class="notice-item"><summary>{title}</summary><p>{copy}</p></details>')
+        else:
+            parts.append(f"<section><h2>{title}</h2><p>{copy}</p></section>")
+    if not dialog:
+        parts.append(f"<p>{NOTICE_AGREEMENT}</p>")
     return "\n".join(parts)
 
 
@@ -54,11 +55,14 @@ POLICIES = {
          "An IP address can be shared by several visitors, and a country estimate can reflect a VPN or a network gateway. The lab uses these fields to investigate repeated failures and service abuse and to establish which terms a visitor accepted."),
         ("Optional dashboard accounts",
          "The lab may record registration, sign-in, sign-out, owner queue reads and failed owner confirmations in the seven-day security log, with the route category and connection details described above. The owner can view a summary of recorded events, including repeated sign-in denials. Separate samples of service failures and rate limiting contain a time bucket, route category and outcome. The logging code excludes form contents, passkey responses and session cookies.",
-         "At sign-up, the lab records the label you enter, an assigned request reference and user identifier, the date of registration, the policy revision, and your request status. Choose a label you are comfortable sharing privately with the operator. A label is self-reported. The operator uses the request reference to review your application and may verify it with you separately.",
+         "A guest approval permits one successful sign-in. Once the session ends, signing in again can place your request back in the approval queue. At sign-up, the lab records the label you enter, an assigned request reference and user identifier, the date of registration, the policy revision, and your request status. Choose a label you are comfortable sharing privately with the operator. A label is self-reported. The operator uses the request reference to review your application and may verify it with you separately.",
          f"The lab stores a passkey credential identifier, public verification key and authentication counter so it can check future sign-ins. Your device or passkey manager handles the private key and any local biometric or PIN verification. The lab receives the signed verification result. {WEBAUTHN}",
          "At dashboard sign-in, the browser creates a separate signing key for that session. While you use a private lab page, the browser periodically signals interaction so the server can record the most recent activity time. The signal contains no typed text, key names or pointer coordinates. The lab stores its public key and short-lived verification data so the server can check proof on each private request. A passkey challenge connects an individual owner decision to the owner’s session, the request reference and the proposed action. An unused challenge stops working after two minutes. Its record can remain until cleanup or deletion of its parent session. The lab records review decisions and their times, the account concerned, and an operator identifier when the owner acts through the review interface. These records support access decisions, revocation and investigation of account problems."),
         ("Hosting and browser verification",
          f"Cloudflare receives requests to this hostname, delivers pages, and processes security events. Turnstile begins checking browser and connection signals when you open the visitor verification, sign-in or access request page. This check starts before you accept the visitor notice or submit an account form. Cloudflare processes signals on behalf of the lab to protect this site and independently uses signals to improve its bot detection. Cloudflare describes its processing locations, safeguards, and privacy contacts in its own notices. {CF_PRIVACY} · {CF_TURNSTILE}"),
+        ("Security alerts and private monitoring",
+         "The owner can review alerts about access attempts, account changes and service interruptions. Critical email alerts, when enabled, contain the time, event type, severity and a link to the protected dashboard. Visitor IPs, account labels and credentials are excluded from these emails.",
+         "The lab is testing a private monitoring connection with synthetic data. Once connected, the owner’s security system may receive selected events with the full source IP, approximate country, time, route category, outcome, severity and policy revision when recorded. The owner uses these records to investigate repeated activity and security incidents. Copies of detailed events expire seven days after the original event. The operator limits access to the monitoring service and the owner."),
         ("Who can receive information",
          "Cloudflare hosts the account database and serves the dashboard. The operator can inspect visitor and account records to review requests, maintain the service, diagnose failures and investigate misuse. The lab may disclose relevant information when required by law. The lab uses no advertising trackers and does not sell these records or publish visitor or account records.",
          f"GitHub hosts the source used to release this site. When you visit GitHub, including its linked policies, GitHub receives that request and applies its own privacy practices. {GH_PRIVACY}"),
@@ -76,7 +80,7 @@ POLICIES = {
          "After a successful browser check, the lab sets a temporary, host-only session cookie. It connects the pending notice with the request that accepts or declines it. The browser sends it only over HTTPS and page scripts cannot read it. The matching pending notice expires on the server after ten minutes.",
          "When you accept or decline, the lab asks the browser to clear the cookie. If you leave without choosing, the browser may retain it according to its session settings. Once the pending notice expires, that cookie cannot complete it."),
         ("Navigation during an admitted visit",
-         "The current document holds the admitted portal in memory. You can read a policy and return within that document. Refreshing the portal, opening it in a new tab, or restoring the document after leaving starts a fresh check. The lab does not store an admission ticket in browser local storage."),
+         "Acceptance sets a new host-only, HTTPS-only cookie that scripts cannot read. For five minutes, refreshes and other tabs in this browser can use it with a non-exportable signing key stored in IndexedDB. Each request needs fresh proof. A signed-in session carries acceptance until it ends. A policy change requires renewed acceptance. Expired keys are unusable and may remain until later cleanup or until you clear browser data. If entry expires during signup, the lab can temporarily keep the request label in this tab’s session storage to restore your draft after verification."),
         ("Theme preference",
          "Choosing System, Light, My mode, or Dark saves a preference in this lab hostname's local storage when your browser permits it. System follows your device setting. You can change your selection at any time or clear site data to remove it. The lab uses this value only to display your chosen theme."),
         ("Dashboard sign-in and passkeys",

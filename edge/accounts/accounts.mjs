@@ -4,7 +4,9 @@ import {
 } from '@simplewebauthn/server';
 import { decodeAttestationObject, isoBase64URL } from '@simplewebauthn/server/helpers';
 import { browserKeyId, consumeSessionProof, sessionChallenge } from './session.mjs';
-export { consumeSessionProof };
+import { deviceSignals } from './device.mjs';
+export { checkOwnerDevice, deviceSignals } from './device.mjs';
+export { consumeSessionProof, sessionChallenge };
 
 const RP = 'lab.nicolasmgioanni.dev';
 const ORIGIN = 'https://' + RP;
@@ -140,16 +142,21 @@ async function options(request, env, data, kind, fetcher, revision) {
   const secret = opaque();
   const cookieHash = await hash(secret);
   const expiresAt = now + CHALLENGE_AGE;
+  const signals = kind === 'login' ? await deviceSignals(request) : null;
   const insert = db.prepare(
     'INSERT OR IGNORE INTO account_challenges(challenge,cookie_hash,token_hash,kind,label,user_handle,policy_revision,expires_at)' +
     ' SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM account_challenges WHERE kind=?) < 1500'
   ).bind(config.challenge,cookieHash,await hash(data.token),kind,label,config.user?.id || null,
-    kind === 'register' ? revision : null,expiresAt,kind);
+    revision,expiresAt,kind);
   const result = kind === 'register' ? await insert.run() : (await db.batch([
     insert,
     db.prepare('INSERT INTO account_login_keys(challenge,public_key,key_id)' +
       ' SELECT challenge,?,? FROM account_challenges WHERE challenge=? AND cookie_hash=?')
       .bind(data.publicKey,keyId,config.challenge,cookieHash),
+    db.prepare(`INSERT INTO account_login_context(challenge,fingerprint,network)
+      SELECT k.challenge,d.fingerprint,CASE WHEN d.fingerprint IS NOT NULL THEN ? END
+      FROM account_login_keys k LEFT JOIN owner_devices d ON d.fingerprint=? WHERE k.challenge=?`)
+      .bind(signals.network,signals.fingerprint,config.challenge),
   ]))[0];
   if (!result.meta.changes) reject(429, 'Request another browser check and try again shortly.');
   const response = reply(200, config, [...clear, cookie(CHALLENGE_COOKIE + config.challenge, secret, CHALLENGE_AGE)]);
@@ -217,23 +224,46 @@ export async function ownerDecisionCounter(account, credential, challenge) {
   } catch { return null; }
 }
 
-async function login(request, db, row, credential) {
+async function login(request, db, row, credential, revision) {
+  if (!revision || row.policy_revision !== revision) reject(409, 'Review the current terms and try again.');
   const account = await db.prepare(
-    "SELECT id,credential_id,user_handle,public_key,counter FROM account_requests WHERE credential_id=? AND status='active'"
+    `SELECT id,credential_id,user_handle,public_key,counter,
+       EXISTS(SELECT 1 FROM account_owner WHERE account_id=r.id) AS owner
+     FROM account_requests r WHERE credential_id=? AND status='active'`
   ).bind(credential.id).first();
   if (!account || credential.response.userHandle !== account.user_handle) reject(403, 'Sign-in unavailable.');
   const newCounter = await assertionCounter(account, credential, row.challenge);
   if (newCounter === null) reject(403, 'Sign-in unavailable.');
   const secret = opaque(), digest = await hash(secret);
   const old = readCookie(request, COOKIE);
-  // D1 runs the batch in one transaction. An intervening approval change or counter update
-  // prevents minting a session, even when two independent challenges finish together.
+  const {fingerprint,network,ip} = await deviceSignals(request);
+  // Require the enrolled certificate and the same network at both ends
+  // of the WebAuthn ceremony. Recheck the role in the transaction itself.
   const results = await db.batch([
-    db.prepare('INSERT INTO account_sessions(digest,account_id,authenticated_at,expires_at)' +
-      " SELECT ?,id,unixepoch(),unixepoch()+? FROM account_requests WHERE id=? AND status='active' AND counter=?" +
-      ' AND EXISTS(SELECT 1 FROM account_login_keys k JOIN account_challenges c ON c.challenge=k.challenge' +
-      " WHERE k.challenge=? AND c.kind='login' AND c.consumed=1 AND c.expires_at>unixepoch())")
-      .bind(digest,SESSION_AGE,account.id,account.counter,row.challenge),
+    db.prepare(`INSERT INTO account_sessions(digest,account_id,authenticated_at,expires_at)
+      SELECT ?,r.id,unixepoch(),unixepoch()+? FROM account_requests r
+      JOIN account_challenges c ON c.challenge=? AND c.kind='login' AND c.consumed=1 AND c.expires_at>unixepoch()
+      JOIN account_login_keys k ON k.challenge=c.challenge
+      JOIN account_login_context ctx ON ctx.challenge=c.challenge
+      JOIN owner_device_policy p ON p.singleton=1
+      LEFT JOIN account_owner o ON o.account_id=r.id
+      WHERE r.id=? AND r.status='active' AND r.counter=? AND c.policy_revision=?
+      AND (o.account_id IS NOT NULL)=?
+      AND ((o.account_id IS NULL AND EXISTS(SELECT 1 FROM guest_session_tickets WHERE account_id=r.id))
+        OR (o.account_id IS NOT NULL AND (p.mode='staged' OR
+          (ctx.fingerprint=? AND ctx.network=? AND EXISTS(
+            SELECT 1 FROM owner_devices d WHERE d.fingerprint=ctx.fingerprint)))))`)
+      .bind(digest,SESSION_AGE,row.challenge,account.id,account.counter,revision,account.owner,fingerprint,network),
+    db.prepare('INSERT INTO account_session_revision(session_digest,policy_revision)' +
+      ' SELECT digest,? FROM account_sessions WHERE digest=?').bind(revision,digest),
+    db.prepare(`INSERT INTO owner_session_context(session_digest,fingerprint,network)
+      SELECT s.digest,ctx.fingerprint,ctx.network FROM account_sessions s
+      JOIN account_owner o ON o.account_id=s.account_id
+      JOIN account_login_context ctx ON ctx.challenge=?
+      JOIN owner_devices d ON d.fingerprint=ctx.fingerprint
+      WHERE s.digest=? AND ctx.fingerprint=? AND ctx.network=?`).bind(row.challenge,digest,fingerprint,network),
+    db.prepare(`DELETE FROM guest_session_tickets WHERE account_id IN
+      (SELECT account_id FROM account_sessions WHERE digest=?)`).bind(digest),
     db.prepare('INSERT INTO account_session_keys(session_digest,public_key,key_id,challenge_key)' +
       ' SELECT ?,public_key,key_id,? FROM account_login_keys WHERE challenge=?' +
       ' AND EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)')
@@ -247,7 +277,28 @@ async function login(request, db, row, credential) {
       ' AND digest IN (SELECT digest FROM account_sessions WHERE account_id=? AND digest<>?' +
       ' ORDER BY authenticated_at DESC,rowid DESC LIMIT -1 OFFSET 9)').bind(digest,account.id,digest),
   ]);
-  if (!results[0].meta.changes) reject(403, 'Sign-in unavailable.');
+  if (!results[0].meta.changes) {
+    if (account.owner) {
+      await db.prepare(`INSERT INTO access_events(at,event,path,ip) SELECT unixepoch(),'owner_device_denied','/owner-device',?
+        WHERE EXISTS(SELECT 1 FROM owner_device_policy WHERE mode='enforced')`).bind(ip).run();
+    } else {
+      // Queue a new request only after proving possession and user verification.
+      // A losing concurrent login must leave the winning session untouched.
+      const renewed = await db.prepare(`UPDATE account_requests SET status='pending',decided_at=NULL,
+        created_at=unixepoch(),expires_at=unixepoch()+?,counter=?,policy_revision=?
+        WHERE id=? AND counter=? AND status='active'
+        AND NOT EXISTS(SELECT 1 FROM account_owner WHERE account_id=?)
+        AND NOT EXISTS(SELECT 1 FROM guest_session_tickets WHERE account_id=?)
+        AND NOT EXISTS(SELECT 1 FROM active_browser_sessions s JOIN account_session_revision v
+          ON v.session_digest=s.digest WHERE s.account_id=? AND v.policy_revision=?)
+        AND EXISTS(SELECT 1 FROM account_login_keys k JOIN account_challenges c ON c.challenge=k.challenge
+          WHERE k.challenge=? AND c.expires_at>unixepoch())
+        AND (SELECT count(*) FROM account_requests WHERE status='pending' AND expires_at>unixepoch())<500`)
+        .bind(REQUEST_AGE,newCounter,revision,account.id,account.counter,account.id,account.id,account.id,revision,row.challenge).run();
+      if (renewed.meta.changes) return null;
+    }
+    reject(403, 'Sign-in unavailable.');
+  }
   return cookie(COOKIE, secret, SESSION_AGE);
 }
 
@@ -264,7 +315,9 @@ async function verify(request, env, data, kind, revision) {
   if (!row) return reply(403,{error:'Start a new passkey check.'},cookies);
   try {
     if (kind === 'register') return reply(201, await register(db,row,data.credential,revision),cookies);
-    cookies.push(await login(request,db,row,data.credential));
+    const sessionCookie = await login(request,db,row,data.credential,revision);
+    if (!sessionCookie) return reply(403,{code:'renewal_requested',error:'A new session was requested. Wait for owner approval.'},cookies);
+    cookies.push(sessionCookie);
     return reply(200,{status:'active'},cookies);
   } catch (e) {
     if (!(e instanceof Rejection)) throw e;
@@ -273,19 +326,20 @@ async function verify(request, env, data, kind, revision) {
 }
 
 // A cookie locates an unverified binding; possession of it does not authorize private reads.
-export async function lookupSessionBinding(request, env) {
+export async function lookupSessionBinding(request, env, revision) {
   if (new URL(request.url).origin !== ORIGIN) return null;
   const secret = readCookie(request, COOKIE);
-  if (!secret) return null;
+  if (!secret || !revision) return null;
   return env.LAB_EVENTS.prepare('SELECT account_id AS id,authenticated_at AS authenticatedAt,digest AS sessionDigest,' +
-    ' public_key AS publicKey,key_id AS keyId,challenge_key AS challengeKey FROM active_browser_sessions WHERE digest=?')
-    .bind(await hash(secret)).first();
+    ' public_key AS publicKey,key_id AS keyId,challenge_key AS challengeKey FROM active_browser_sessions s' +
+    ' JOIN account_session_revision v ON v.session_digest=s.digest WHERE digest=? AND v.policy_revision=?')
+    .bind(await hash(secret),revision).first();
 }
 
-export async function issueSessionChallenge(request,env) {
+export async function issueSessionChallenge(request,env,revision) {
   try {
     await input(request,256);
-    const binding = await lookupSessionBinding(request,env);
+    const binding = await lookupSessionBinding(request,env,revision);
     return binding ? reply(200,await sessionChallenge(binding)) : reply(401,{error:'Sign in to continue.'});
   } catch (error) {
     if (error instanceof Rejection) return reply(error.status,{error:error.message});
@@ -308,7 +362,7 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision, 
       if (stage === 'options') return await options(request,env,data,kind,fetcher,policyRevision);
       return await verify(request,env,data,kind,policyRevision);
     }
-    const binding = await lookupSessionBinding(request,env);
+    const binding = await lookupSessionBinding(request,env,policyRevision);
     const proof = binding && await consumeSessionProof(request,env.LAB_EVENTS,binding);
     if (!proof) return reply(401,{error:'Confirm this browser session to sign out.'});
     await input(new Request(request.url,{method:'POST',headers:request.headers,body:proof}),4096);

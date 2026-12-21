@@ -151,13 +151,14 @@
         mount(new DOMParser().parseFromString(html, 'text/html'));
       } else if (!applyDeadline(result, started)) return;
       document.body.hidden = false;
+      window.dispatchEvent(new Event('lab-private-verified'));
     } catch {
       if (checking === controller) retryView();
     } finally {
       clearTimeout(deadline);
       if (checking === controller) {
         checking = null;
-        timer = setTimeout(verify, 60000);
+        timer = setTimeout(verify, 20000);
       }
     }
   }
@@ -203,6 +204,7 @@
   for (const type of ['pointerdown','keydown','wheel','click']) {
     window.addEventListener(type, reportInput, {capture:true, passive:true});
   }
+  window.addEventListener('offline', retryView);
   window.addEventListener('focus', resumed);
   window.addEventListener('lab-session-ended', signIn);
   window.addEventListener('lab-session-changed', sessionChanged);

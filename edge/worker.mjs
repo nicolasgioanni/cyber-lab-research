@@ -27,7 +27,7 @@ const REVIEW_DECISION = '/api/review/decision';
 const REVIEW_OPTIONS = REVIEW_DECISION + '/options';
 const COOKIE_PREFIX = '__Host-lab_visit_';
 const WEEK = 7 * 86400;
-const HOUR = 3600;
+/* PACK:ENTRY_CODE */
 const NOTICE_TTL = 600;
 const text = new TextEncoder();
 const schemas = new WeakMap();
@@ -137,7 +137,7 @@ async function record(db, request, event, path, now) {
 }
 function routeCategory(path) {
   if (ACCOUNT_POSTS.has(path)) return path.split('/')[3];
-  if ([REVIEW_LIST,REVIEW_OPTIONS,REVIEW_DECISION,REVIEW_SUMMARY,'/review'].includes(path)) return 'review';
+  if (OWNER_READS.has(path) || path===REVOKE_DEVICE || [REVIEW_LIST,REVIEW_OPTIONS,REVIEW_DECISION,REVIEW_SUMMARY,'/review'].includes(path)) return 'review';
   if (POST_PATHS.includes(path) || path === '/verify') return 'admission';
   return ACCOUNT_PAGES.has(path) ? path.slice(1) : 'site';
 }
@@ -159,10 +159,11 @@ async function sampleSecurity(env, event, path) {
     console.warn('Lab security observation unavailable', event, route);
   }
 }
-async function recordAccountEvent(db,request,event,path,now) {
+async function recordAccountEvent(db,request,event,path,now,env) {
   try {
     await db.batch([eventStatement(db,request,event,path,now), ...trimAccessEvents(db,now)]);
   } catch {
+    if (env) await sampleSecurity(env,'telemetry_unavailable',path);
     console.warn('Lab account telemetry unavailable.');
   }
 }
@@ -241,17 +242,26 @@ async function accept(db, request, now) {
     fromBase64(signature[1]), text.encode(signed));
   if (!valid) return null;
   const receipt = random();
+  const entrySecret = random();
+  const newDigest = await digest(text.encode(entrySecret));
+  const challengeKey = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+    .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
   const results = await db.batch([
     db.prepare(`UPDATE admission_proofs SET nonce=? WHERE grant_digest=? AND nonce=? AND EXISTS
       (SELECT 1 FROM admission_grants WHERE digest=? AND stage='notice' AND expires>unixepoch())`).bind(receipt,cookieHash,pendingNonce,cookieHash),
     db.prepare(`UPDATE admission_grants SET stage='accepted', expires=? WHERE digest=? AND EXISTS
-      (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND nonce=?)`).bind(now + HOUR,cookieHash,cookieHash,receipt),
+      (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND nonce=?)`).bind(now + VISIT_TTL,cookieHash,cookieHash,receipt),
+    db.prepare(`INSERT INTO visit_bindings(grant_digest,secret_hash,revision,challenge_key)
+      SELECT grant_digest,?,?,? FROM admission_proofs WHERE grant_digest=? AND nonce=?`)
+      .bind(newDigest,POLICY_REVISION,challengeKey,cookieHash,receipt),
     db.prepare('INSERT INTO access_events(at,event,path,ip,country,user_agent,policy_revision) SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM admission_proofs WHERE grant_digest=? AND nonce=?)')
       .bind(...eventFields(request,'accepted',ACCEPT,now),POLICY_REVISION,cookieHash,receipt), ...maintenance(db,now)
   ]);
   if (results[0].meta.changes !== 1) return null;
-  // No bearer grant survives acceptance. The reviewed document is delivered in this response only.
-  return documentResponse(DOCUMENTS['/'], 'POST', {'Set-Cookie': cookie(keyId, ''), 'X-Lab-Session-Seconds': String(HOUR)});
+  const result = documentResponse(DOCUMENTS['/'], 'POST', {'Set-Cookie': cookie(keyId, ''),
+    'X-Lab-Session-Seconds': String(VISIT_TTL)});
+  result.headers.append('Set-Cookie',entryCookie(entrySecret));
+  return result;
 }
 async function decline(db, request, now) {
   const keyId = request.headers.get('X-Lab-Visit') || '';
@@ -296,13 +306,15 @@ async function serve(request, env, fetcher) {
     const destination = PUBLIC_POLICIES.has(path) || ACCOUNT_PAGES.has(path) ? path : '/verify';
     return read ? redirect(ORIGIN + destination) : response('Forbidden',403);
   }
+  if (path === '/api/soc/events') return labFeed(request,env);
   const accountPost = ACCOUNT_POSTS.has(path);
+  const visitChallenge = path === VISIT_CHALLENGE;
   const sessionChallenge = path === SESSION_CHALLENGE;
   const sessionActivity = path === SESSION_ACTIVITY;
-  const reviewPost = path === REVIEW_DECISION || path === REVIEW_OPTIONS;
-  const postOnly = POST_PATHS.includes(path) || accountPost || reviewPost || sessionChallenge || sessionActivity;
+  const reviewPost = path === REVOKE_DEVICE || path === REVIEW_DECISION || path === REVIEW_OPTIONS;
+  const postOnly = visitChallenge || POST_PATHS.includes(path) || accountPost || reviewPost || sessionChallenge || sessionActivity;
   const logout = path === '/api/accounts/logout';
-  const reviewRead = path === REVIEW_LIST || path === REVIEW_SUMMARY;
+  const reviewRead = OWNER_READS.has(path) || path === REVIEW_LIST || path === REVIEW_SUMMARY;
   if (path.startsWith('/api/') && !accountPost && !reviewPost && !reviewRead && !sessionChallenge && !sessionActivity)
     return response('Not found',404);
   if (postOnly ? method !== 'POST' : !read)
@@ -347,11 +359,30 @@ async function serve(request, env, fetcher) {
     await record(db,request,'request_denied',POST_PATHS.includes(path) ? path : '/unknown',now);
     return response(message,status,headers);
   };
+  if (visitChallenge) {
+    const binding = await visitBinding(request,env);
+    if (!binding) {
+      if (request.headers.get('Cookie')?.includes(ENTRY_COOKIE+'=')) await sampleSecurity(env,'admission_expired',path);
+      return needsAdmission();
+    }
+    return reviewJson(await LabAccounts.sessionChallenge(binding));
+  }
   if (sessionChallenge) {
-    const result = await LabAccounts.issueSessionChallenge(request,env);
+    const result = await LabAccounts.issueSessionChallenge(request,env,POLICY_REVISION);
     return response(result.body,result.status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
   }
   if (accountPost) {
+    if (!logout) {
+      const proof = await admissionProof(request,env);
+      if (!proof) {
+        await sampleSecurity(env,'admission_denied',path);
+        return needsAdmission();
+      }
+      // Use only the bytes the browser signed. Preserve the original edge metadata.
+      const verified = new Request(request.url,{method:'POST',headers:request.headers,body:proof.body,cf:request.cf});
+      if (!verified.cf && request.cf) Object.defineProperty(verified,'cf',{value:request.cf});
+      request = verified;
+    }
     const onLogout = () => recordAccountEvent(db,request,'signed_out',path,now);
     let failure = 'service_unavailable';
     const result = await LabAccounts.accountApi(request,env,fetcher,POLICY_REVISION,onLogout,
@@ -365,7 +396,7 @@ async function serve(request, env, fetcher) {
       // This separate per-location budget bounds detailed records even across
       // many source addresses. The underlying authentication decision is final.
       if (result.ok || await rateStatus(env.LAB_ADMISSION_LIMITER,'denial-log:'+event).catch(() => 503) === 204) {
-        await recordAccountEvent(db,request,event,path,now);
+        await recordAccountEvent(db,request,event,path,now,env);
       } else {
         await sampleSecurity(env,'denial_log_limited',path);
       }
@@ -376,11 +407,15 @@ async function serve(request, env, fetcher) {
       if (key !== 'set-cookie') secured.headers.set(key,value);
     }
     for (const value of result.headers.getSetCookie()) secured.headers.append('Set-Cookie',value);
+    if (result.ok && (logout || path === '/api/accounts/login/verify')) {
+      await forgetVisit(request,db);
+      secured.headers.append('Set-Cookie',entryCookie(''));
+    }
     return secured;
   }
-  if (path === '/login' || path === '/signup') {
-    return documentResponse(DOCUMENTS[path].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY),method,
-      {'Content-Security-Policy':TURNSTILE_CSP});
+  if (['/login','/signup','/verify'].includes(path) && request.headers.has('X-Lab-Entry')) {
+    if (url.search) return response('Invalid destination',400);
+    return admittedPage(request,env,path,now);
   }
   if (path === '/dashboard' || path === '/review' || sessionActivity || reviewRead || reviewPost) {
     return privateRoute(request,env,path);
@@ -395,14 +430,18 @@ async function serve(request, env, fetcher) {
   }
   if (path === ACCEPT) return await accept(db,request,now) || deny('Admission expired or proof invalid. Restart verification.',403);
   if (path === DECLINE) return decline(db,request,now);
-  if (path === '/verify') {
+  if (['/login','/signup','/verify'].includes(path)) {
     // Separate the visit log budget from admission. Refreshing never consumes a verification attempt.
     if (method === 'GET') {
       const logAllowed = await checkAdmissionRate(request, env.LAB_ADMISSION_LIMITER, 'visit-log:')
         .then(limited => limited === null, () => false);
-      if (logAllowed) await record(db,request,'verification_opened','/verify',now);
+      if (logAllowed) await record(db,request,'verification_opened',path,now);
+      else await sampleSecurity(env,'visit_unavailable',path);
     }
-    const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY);
+    const jar = request.headers.get('Cookie') || '';
+    const resume = jar.includes(ENTRY_COOKIE+'=') ? 'visit' : jar.includes('__Host-lab_account=') ? 'session' : '';
+    const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY)
+      .replace('<body ', '<body data-resume="'+resume+'" ');
     // The retired one-hour cookie from the previous site can never authorize a request here.
     const clear = /(?:^|;\s*)__Host-lab_access=/.test(request.headers.get('Cookie') || '');
     const headers = {'Content-Security-Policy':TURNSTILE_CSP};
@@ -413,6 +452,8 @@ async function serve(request, env, fetcher) {
 }
 /* PACK:ACCOUNTS_CODE */
 /* PACK:REVIEW_CODE */
+/* PACK:MONITOR_CODE */
+/* PACK:DASHBOARD_CODE */
 async function handle(request, env, fetcher = fetch) {
   try { return await serve(request,env,fetcher); }
   catch (error) {

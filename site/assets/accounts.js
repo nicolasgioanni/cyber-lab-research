@@ -1,15 +1,18 @@
-(() => {
+(function initializeAccount() {
   'use strict';
   const byId = id => document.getElementById(id);
   const lifetime = new AbortController();
-  const post = (path, data) => fetch(path, {
+  const post = (path, data) => window.labBrowserSession.entry(path, {
     method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
     redirect: 'error', referrerPolicy: 'same-origin', headers: {'Content-Type': 'application/json'},
     signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(20000)]), body: JSON.stringify(data)
-  });
+  },document.body.dataset.entry);
 
   const form = byId('account-form');
-  if (!form) return;
+  if (!form) {
+    document.addEventListener('lab:account-ready',initializeAccount,{once:true});
+    return;
+  }
   const action = form.dataset.action;
   const register = action === 'register';
   const fields = byId('request-fields');
@@ -32,6 +35,14 @@
 
   const agreement = byId('request-terms');
   if (agreement) agreement.checked = false;
+  const draftKey = 'lab-signup-draft';
+  function renewAdmission() {
+    if (register) {
+      try { sessionStorage.setItem(draftKey, JSON.stringify({value:byId('request-label').value,until:Date.now()+600000})); }
+      catch { /* Verification is required even with browser storage blocked. */ }
+    }
+    location.reload();
+  }
   window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
     else if (agreement) agreement.checked = false;
@@ -193,6 +204,11 @@
 
   if (register) {
     const label = byId('request-label');
+    try {
+      const draft = JSON.parse(sessionStorage.getItem(draftKey));
+      sessionStorage.removeItem(draftKey);
+      if (draft?.until > Date.now() && typeof draft.value === 'string') label.value = draft.value.slice(0,64);
+    } catch { /* No saved draft. */ }
     label.addEventListener('input', event => {
       if (!event.isComposing) validateRequestLabel();
     });
@@ -212,6 +228,14 @@
 
   async function checkResponse(result) {
     if (result.ok) return;
+    if (result.status === 401) {
+      renewAdmission();
+      throw Error('Review the access notice again to continue.');
+    }
+    if (result.status === 403 && !register) {
+      const details = await result.json().catch(() => ({}));
+      if (details.code === 'renewal_requested') throw Error('Your previous session ended. A new request is waiting for owner approval.');
+    }
     let message = 'The account service could not complete this request. Try again.';
     if (result.status === 429 || result.status === 503) {
       const wait = retryDelay(result);
@@ -243,6 +267,7 @@
     // The wall clock includes sleep. The monotonic clock covers backward clock changes.
     const left = Math.min(passkeyDeadline.wall - Date.now(), passkeyDeadline.tick - performance.now());
     if (left <= 0) {
+      if (Number(document.body.dataset.deadline) <= Date.now()) { clearPasskey(); renewAdmission(); return false; }
       retry.textContent = register ? 'Restart access request' : 'Restart sign-in';
       fail('Your passkey request expired. Restart to get a fresh browser check.');
       return false;
@@ -258,6 +283,7 @@
   });
 
   async function prepare() {
+    if (Number(document.body.dataset.deadline) <= Date.now()) { renewAdmission(); return; }
     if (register) {
       validateRequestLabel();
       if (!byId('request-label').reportValidity() || !agreement.reportValidity()) return;
@@ -286,7 +312,7 @@
     if (!Number.isSafeInteger(expiresAt) || !Number.isSafeInteger(serverTime) || serverTime <= 0 || expiresAt <= 0) {
       throw Error('The passkey request deadline was unavailable. Start a fresh check.');
     }
-    const duration = expiresAt - serverTime;
+    const duration = Math.min(expiresAt - serverTime,Number(document.body.dataset.deadline || Infinity) - started.wall);
     passkeyDeadline = {wall: started.wall + duration, tick: started.tick + duration};
     options = register ? PublicKeyCredential.parseCreationOptionsFromJSON(raw) :
       PublicKeyCredential.parseRequestOptionsFromJSON(raw);
