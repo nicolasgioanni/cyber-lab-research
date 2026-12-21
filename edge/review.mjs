@@ -172,7 +172,7 @@ async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedB
   const proofSelect = 'SELECT 1 FROM account_review_challenges WHERE challenge=? AND session_digest=? AND actor=? AND target=? AND decision=? AND expires_at>unixepoch()';
   const stale = () => reviewJson({error:'This confirmation expired or the request changed. Review the request again.'},409);
   if (!await db.prepare(proofSelect).bind(...proofArgs).first()) return stale();
-  const newCounter = await LabAccounts.ownerDecisionCounter(account,input.credential,input.challenge);
+  const newCounter = await LabAccounts.ownerDecisionCounter(account,input.credential,input.challenge,ORIGIN);
   if (newCounter === null) return reviewJson({error:'The passkey did not verify this decision.'},400);
   const receipt = crypto.randomUUID();
   // A unique audit receipt authorizes the related updates in this single D1 transaction.
@@ -202,14 +202,8 @@ async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedB
 // login bound to the same enrollment and network. Return no raw identifiers.
 async function ownerDeviceCheck(request,db,ownerArgs) {
   const {fingerprint,network} = await LabAccounts.deviceSignals(request);
-  if (fingerprint) {
-    await db.prepare(`UPDATE owner_devices SET verified_at=unixepoch()
-      WHERE fingerprint=? AND EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN})
-      AND EXISTS (SELECT 1 FROM owner_session_context
-        WHERE session_digest=? AND fingerprint=? AND network=?)
-      AND EXISTS (SELECT 1 FROM owner_device_policy WHERE mode='staged')`)
-      .bind(fingerprint,...ownerArgs,ownerArgs[1],fingerprint,network).run();
-  }
+  // Reading a dashboard never qualifies a device for activation. Only
+  // a successful owner-host passkey preflight can set the readiness time.
   const {results} = await db.prepare(`SELECT p.mode,d.slot,
       (d.fingerprint=ctx.fingerprint AND d.fingerprint=? AND ctx.network=?) AS current
     FROM owner_device_policy p LEFT JOIN owner_devices d ON 1
@@ -253,7 +247,7 @@ async function revokeOwnerDevice(request,db,ownerArgs,session,body) {
   }
   if (typeof input.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.challenge) || !input.credential)
     return invalid();
-  const counter = await LabAccounts.ownerDecisionCounter(key,input.credential,input.challenge);
+  const counter = await LabAccounts.ownerDecisionCounter(key,input.credential,input.challenge,ORIGIN);
   if (counter === null) return invalid();
   // A successful deletion invalidates pending proofs for that fingerprint
   // and every session bound to it, including in other tabs.

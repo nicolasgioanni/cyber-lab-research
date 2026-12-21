@@ -11,11 +11,20 @@ function entryCookie(value) {
     (value ? VISIT_TTL : 0);
 }
 
+// Separate the two origins even when they share the same lab database.
+// Bind pending notices and accepted visits to the exact owner device and network.
+async function admissionDigest(request, secret) {
+  if (!OWNER_PORTAL) return digest(text.encode(secret));
+  const {fingerprint,network} = await LabAccounts.deviceSignals(request);
+  if (!fingerprint || !network) return null;
+  return digest(text.encode([ORIGIN,fingerprint,network,secret].join(':')));
+}
+
 async function entryDigest(request) {
   const cookies = (request.headers.get('Cookie') || '').split(';').map(v => v.trim())
     .filter(v => v.startsWith(ENTRY_COOKIE + '='));
   const secret = cookies.length === 1 && cookies[0].slice(ENTRY_COOKIE.length + 1);
-  return /^[a-f0-9]{64}$/.test(secret) ? digest(text.encode(secret)) : null;
+  return /^[a-f0-9]{64}$/.test(secret) ? admissionDigest(request,secret) : null;
 }
 
 async function visitBinding(request,env) {
@@ -38,6 +47,7 @@ async function admissionProof(request,env) {
   const kind = request.headers.get('X-Lab-Entry');
   if (kind !== 'visit' && kind !== 'session') return null;
   const session = kind === 'session';
+  if (OWNER_PORTAL && session) return null;
   const binding = session ? await LabAccounts.lookupSessionBinding(request,env,POLICY_REVISION)
                           : await visitBinding(request,env);
   if (!binding) return null;
@@ -46,7 +56,16 @@ async function admissionProof(request,env) {
   const remaining = session ? (await env.LAB_EVENTS.prepare(
     'SELECT remaining FROM active_browser_sessions WHERE digest=?').bind(binding.sessionDigest).first())?.remaining
     : binding.remaining;
-  return remaining > 0 ? {remaining,body,kind} : null;
+  if (!(remaining > 0)) return null;
+  // An owner acceptance can start only one session. Two signed callbacks
+  // racing with the same visit must not both proceed to authentication.
+  if (OWNER_PORTAL && new URL(request.url).pathname === '/api/accounts/login/verify') {
+    const used = await env.LAB_EVENTS.prepare(`DELETE FROM admission_grants
+      WHERE digest=? AND stage='accepted' AND expires>unixepoch() RETURNING digest`)
+      .bind(binding.sessionDigest).first();
+    if (used?.digest !== binding.sessionDigest) return null;
+  }
+  return {remaining,body,kind};
 }
 
 function needsAdmission() {

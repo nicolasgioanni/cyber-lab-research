@@ -40,3 +40,5 @@ npm --prefix edge/accounts ci --ignore-scripts
 npm --prefix edge/accounts test
 npm --prefix edge/accounts run build
 ```
+
+For a separate local owner build, run `python3 edge/package.py --owner`. This writes a Worker and a directory of presentation assets under `.local/owner/`. The public Pages build uses only `dist/`. Both builds use the same policy text. Building them does not authorize any device or enable a new hostname.
