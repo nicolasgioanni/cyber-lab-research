@@ -30,6 +30,7 @@
   let phase = 'checking';
   let timer;
   let retryAt = 0;
+  let ownerAttemptSent = false;
   let retryTimer;
   const retryLabel = retry.textContent;
 
@@ -345,6 +346,9 @@
     clearPasskey();
     phase = 'verifying';
     if (!credential) throw new DOMException('Passkey unavailable', 'NotAllowedError');
+    // An owner verification consumes the admission even when authentication
+    // fails. A retry must fetch a fresh notice before starting another passkey.
+    ownerAttemptSent = !register && document.body.dataset.owner === 'true';
     const result = await post('/api/accounts/' + action + '/verify', {credential: credential.toJSON()});
     await checkResponse(result);
     const outcome = await result.json();
@@ -352,6 +356,13 @@
     if (register && outcome.status === 'pending' && typeof outcome.requestId === 'string' && outcome.requestId.length) {
       phase = 'complete';
       showRequest(outcome.requestId);
+    } else if (ownerAttemptSent && outcome.preflight === true) {
+      phase = 'complete';
+      primary.hidden = true;
+      retry.hidden = true;
+      status.textContent = 'Device check complete. Owner access is still in testing. Use your existing lab sign-in.';
+      status.tabIndex = -1;
+      status.focus();
     } else if (!register && outcome.status === 'active') {
       phase = 'complete';
       location.replace(location.hash === '#review' ? '/review' : '/dashboard');
@@ -375,7 +386,11 @@
       }
     }
   });
-  retry.addEventListener('click', start);
+  retry.addEventListener('click', () => {
+    if (ownerAttemptSent) {
+      if (phase === 'failed' && retryAt <= Date.now()) renewAdmission();
+    } else start();
+  });
   window.addEventListener('focus', refreshRetry);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRetry(); });
   if (!window.isSecureContext || !navigator.credentials || !window.PublicKeyCredential?.prototype.toJSON ||

@@ -20,7 +20,7 @@ const monitorEvents = {
   login_denied:'denied', signed_in:'allowed', signed_out:'observed', account_denied:'denied',
   registration_started:'observed', registration_start_denied:'denied', registration_requested:'observed',
   registration_denied:'denied', owner_queue_read:'allowed', private_access_denied:'denied',
-  owner_role_changed:'changed', owner_confirmation_failed:'failed', owner_device_enrolled:'changed',
+  owner_role_changed:'changed', owner_confirmation_failed:'failed', owner_device_enrolled:'changed', owner_device_checked:'observed',
   owner_device_revoked:'changed', owner_network_changed:'changed', owner_device_policy_changed:'changed',
   owner_device_denied:'denied', rate_limited:'denied', service_unavailable:'failed',
   denial_log_limited:'failed', visit_unavailable:'failed', telemetry_unavailable:'failed',

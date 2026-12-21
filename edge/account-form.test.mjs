@@ -112,3 +112,42 @@ test('an expired device prompt cannot submit or replace a newer attempt', async 
   assert.equal(ui.get('account-submit').textContent, 'Use passkey');
   assert.equal(ui.get('account-submit').disabled, false);
 });
+
+test('owner preflight finishes in place without opening a private view', async () => {
+  const ui = await prepare('login', path => path.endsWith('/options') ? options('login') : Response.json({preflight:true}));
+  ui.location.hash = '#review';
+  ui.document.body.dataset.owner = 'true';
+  await ui.submit();
+  assert.deepEqual(ui.redirects, []);
+  assert.equal(ui.get('account-submit').hidden, true);
+  assert.equal(ui.get('account-retry').hidden, true);
+  assert.match(ui.get('account-status').textContent, /Device check complete.*still in testing.*existing lab sign-in/);
+  assert.equal(ui.document.activeElement, ui.get('account-status'));
+  await ui.submit();
+  assert.deepEqual(ui.ceremonies, ['login']);
+});
+
+test('active owner sign-in preserves only the review destination', async () => {
+  for (const [hash, target] of [['', '/dashboard'], ['#review', '/review'], ['#unrecognized', '/dashboard']]) {
+    const ui = await prepare('login', path => path.endsWith('/options') ? options('login') : Response.json({status:'active'}));
+    ui.location.hash = hash;
+    ui.document.body.dataset.owner = 'true';
+    await ui.submit();
+    assert.deepEqual(ui.redirects, [target]);
+  }
+});
+
+test('a rejected owner assertion restarts at the notice after the server retry window', async () => {
+  const ui = await prepare('login', path => path.endsWith('/options') ? options('login') :
+    new Response(null,{status:429, headers:{'Retry-After':'5'}}));
+  ui.location.hash = '#review';
+  ui.document.body.dataset.owner = 'true';
+  await ui.submit();
+  ui.clickRetry();
+  assert.equal(ui.location.reloads, 0);
+  ui.advance(5000);
+  ui.clickRetry();
+  assert.equal(ui.location.reloads, 1);
+  assert.equal(ui.location.hash, '#review');
+  assert.equal(ui.widgetChecks(), 1);
+});

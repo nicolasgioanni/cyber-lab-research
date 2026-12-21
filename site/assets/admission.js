@@ -11,10 +11,14 @@
   const encoder = new TextEncoder();
   const policyPaths = ['/access-notice', '/privacy', '/cookies', '/terms', '/security', '/ai-disclosure'];
   const revision = document.body.dataset.policyRevision;
-  const destination = ['/login','/signup'].includes(location.pathname) ? location.pathname : '/verify';
+  const owner = document.body.dataset.owner === 'true';
+  const destination = owner ? '/login' :
+    ['/login','/signup'].includes(location.pathname) ? location.pathname : '/verify';
   const account = destination !== '/verify';
   const review = destination === '/login' && location.hash === '#review';
-  const resume = document.body.dataset.resume;
+  // A new owner sign-in always starts at the notice. Active sessions
+  // resume through the signed dashboard and review views instead.
+  const resume = owner ? '' : document.body.dataset.resume;
   let startedAt;
   // Use native disclosures for keyboard behavior. Closing siblings also covers
   // browsers that have not implemented mutually exclusive named details.
@@ -320,6 +324,8 @@
       const page = new DOMParser().parseFromString(html, 'text/html');
       const main = page.querySelector('main');
       const home = main?.firstElementChild;
+      if (owner && (kind !== 'visit' || page.body.dataset.owner !== 'true' ||
+          !main?.querySelector('#account-form[data-action="login"]'))) throw Error();
       if (account ? !main?.querySelector('#account-form') :
           !home?.matches('[data-portal-home]') || main.childElementCount !== 1) throw Error();
       const seconds = Number(result.headers.get('X-Lab-Session-Seconds'));

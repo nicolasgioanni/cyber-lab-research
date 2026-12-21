@@ -136,3 +136,30 @@ BEGIN
   DELETE FROM account_sessions WHERE account_id=OLD.account_id;
   DELETE FROM guest_session_tickets WHERE account_id=OLD.account_id;
 END;
+
+-- Existing installations retain their original role and rollout triggers.
+-- Add guards separately so a schema refresh preserves current enrollments.
+-- A new owner must prove both devices again, starting fresh ceremonies.
+CREATE TRIGGER IF NOT EXISTS reset_owner_preflight_on_assignment AFTER INSERT ON account_owner
+BEGIN
+  UPDATE owner_devices SET verified_at=NULL;
+  DELETE FROM account_login_context WHERE fingerprint IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS reset_owner_preflight_on_transfer AFTER UPDATE OF account_id ON account_owner
+WHEN OLD.account_id<>NEW.account_id
+BEGIN
+  UPDATE owner_devices SET verified_at=NULL;
+  DELETE FROM account_login_context WHERE fingerprint IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS reset_owner_preflight_on_removal AFTER DELETE ON account_owner
+BEGIN
+  UPDATE owner_devices SET verified_at=NULL;
+  DELETE FROM account_login_context WHERE fingerprint IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS owner_preflight_time_guard BEFORE UPDATE OF mode ON owner_device_policy
+WHEN NEW.mode='enforced' AND OLD.mode<>'enforced'
+BEGIN
+  SELECT RAISE(ABORT, 'Verify both devices before activation')
+    WHERE EXISTS (SELECT 1 FROM owner_devices
+                  WHERE typeof(verified_at)<>'integer' OR verified_at>unixepoch());
+END;

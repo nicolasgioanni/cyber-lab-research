@@ -4,7 +4,8 @@ const PUBLIC_POLICIES = new Set(/* PACK:POLICY_ROUTES */ null);
 const POLICY_REVISION = /* PACK:REVISION */ null;
 const SCHEMA = /* PACK:SCHEMA */ null;
 const ASSET_URLS = /* PACK:ASSETS */ null;
-const HOST = 'lab.nicolasmgioanni.dev';
+const OWNER_PORTAL = /* PACK:OWNER_PORTAL */ null;
+const HOST = OWNER_PORTAL ? 'owner.lab.nicolasmgioanni.dev' : 'lab.nicolasmgioanni.dev';
 const ORIGIN = 'https://' + HOST;
 const ACCEPT = '/access/accept';
 const VERIFY = '/access/verify';
@@ -198,7 +199,7 @@ async function verifyBot(request, secret, input, fetcher) {
 function noticeDigest(nonce) { return digest(text.encode(POLICY_REVISION + ':' + nonce)); }
 async function issueNotice(db, request, input, now) {
   const secret = random();
-  const cookieHash = await digest(text.encode(secret));
+  const cookieHash = await admissionDigest(request,secret);
   const nonce = random();
   const pendingNonce = await noticeDigest(nonce);
   const results = await db.batch([
@@ -230,7 +231,7 @@ async function accept(db, request, now) {
   const pendingNonce = await noticeDigest(nonce);
   const secret = cookieValue(request, keyId);
   if (!secret) return null;
-  const cookieHash = await digest(text.encode(secret));
+  const cookieHash = await admissionDigest(request,secret);
   const row = await db.prepare(`SELECT p.public_key FROM admission_proofs p JOIN admission_grants g ON p.grant_digest=g.digest
     WHERE g.digest=? AND g.stage='notice' AND g.expires>unixepoch() AND p.key_id=? AND p.nonce=?`)
     .bind(cookieHash, keyId, pendingNonce).first();
@@ -243,7 +244,7 @@ async function accept(db, request, now) {
   if (!valid) return null;
   const receipt = random();
   const entrySecret = random();
-  const newDigest = await digest(text.encode(entrySecret));
+  const newDigest = await admissionDigest(request,entrySecret);
   const challengeKey = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
     .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
   const results = await db.batch([
@@ -258,7 +259,8 @@ async function accept(db, request, now) {
       .bind(...eventFields(request,'accepted',ACCEPT,now),POLICY_REVISION,cookieHash,receipt), ...maintenance(db,now)
   ]);
   if (results[0].meta.changes !== 1) return null;
-  const result = documentResponse(DOCUMENTS['/'], 'POST', {'Set-Cookie': cookie(keyId, ''),
+  // Owner forms are released only by the subsequent signed GET.
+  const result = documentResponse(OWNER_PORTAL ? '' : DOCUMENTS['/'], 'POST', {'Set-Cookie': cookie(keyId, ''),
     'X-Lab-Session-Seconds': String(VISIT_TTL)});
   result.headers.append('Set-Cookie',entryCookie(entrySecret));
   return result;
@@ -267,7 +269,7 @@ async function decline(db, request, now) {
   const keyId = request.headers.get('X-Lab-Visit') || '';
   const secret = /^[a-f0-9]{64}$/.test(keyId) && cookieValue(request, keyId);
   if (!secret) return response(null, 204);
-  const cookieHash = await digest(text.encode(secret));
+  const cookieHash = await admissionDigest(request,secret);
   const pending = "SELECT 1 FROM admission_grants g JOIN admission_proofs p ON p.grant_digest=g.digest WHERE g.digest=? AND p.key_id=? AND g.stage='notice'";
   await db.batch([
     db.prepare(eventInsert + 'SELECT ?,?,?,?,?,? WHERE EXISTS (' + pending + ')')
@@ -301,6 +303,9 @@ async function serve(request, env, fetcher) {
   const {method} = request;
   const path = url.pathname;
   const read = method === 'GET' || method === 'HEAD';
+  if (OWNER_PORTAL && (url.origin !== ORIGIN || path === '/signup' ||
+      path.startsWith('/api/accounts/register/') || path.startsWith('/api/soc/')))
+    return response('Not found',404);
   if (url.origin !== ORIGIN) {
     if (path.startsWith('/api/')) return response('Forbidden',403);
     const destination = PUBLIC_POLICIES.has(path) || ACCOUNT_PAGES.has(path) ? path : '/verify';
@@ -343,6 +348,7 @@ async function serve(request, env, fetcher) {
     }
     if (path === '/exit' || PUBLIC_POLICIES.has(path)) return documentResponse(DOCUMENTS[path], method);
     if (path.startsWith('/assets/') || path.startsWith('/_')) return response('Not found',404);
+    if (OWNER_PORTAL && !reviewRead && !ACCOUNT_PAGES.has(path)) return redirect('/dashboard');
     if (path === '/verify' && url.searchParams.has('view')) return redirect('/verify');
     if (path !== '/verify' && !ACCOUNT_PAGES.has(path) && !reviewRead) return redirect('/verify');
   }
@@ -354,6 +360,19 @@ async function serve(request, env, fetcher) {
     return response('Lab admission is temporarily unavailable.',503,{'Retry-After':'120'});
   }
   await prepareDatabase(db);
+  if (OWNER_PORTAL && (requiresBotConfig || visitChallenge)) {
+    const {fingerprint,network} = await LabAccounts.deviceSignals(request);
+    // Staged enrollment verifies one known key at a time. It cannot create
+    // a session. Admin enrollment requires independently verified hardware.
+    const approved = fingerprint && network && await db.prepare(`SELECT 1 AS ok FROM owner_devices d
+      JOIN owner_device_policy p ON p.singleton=1 WHERE d.fingerprint=?
+      AND (p.mode='enforced' OR (p.mode='staged' AND ?=1))`)
+      .bind(fingerprint,Number(env.LAB_OWNER_PREFLIGHT==='enabled')).first();
+    if (!approved) {
+      await sampleSecurity(env,'private_access_denied',path);
+      return response('Forbidden',403);
+    }
+  }
   const now = Math.floor(Date.now()/1000);
   const deny = async (message, status, headers = {}) => {
     await record(db,request,'request_denied',POST_PATHS.includes(path) ? path : '/unknown',now);
@@ -391,7 +410,8 @@ async function serve(request, env, fetcher) {
       await sampleSecurity(env,result.status === 429 ? 'rate_limited' : failure,path);
     } else if (!logout) {
       const outcomes = ACCOUNT_OUTCOMES[path];
-      const event = result.ok ? outcomes[0] :
+      const event = result.ok && result.headers.get('X-Lab-Preflight') === '1' ? 'owner_device_checked' :
+        result.ok ? outcomes[0] :
         path === '/api/accounts/login/verify' && result.status !== 403 ? 'login_input_rejected' : outcomes[1];
       // This separate per-location budget bounds detailed records even across
       // many source addresses. The underlying authentication decision is final.
@@ -439,7 +459,7 @@ async function serve(request, env, fetcher) {
       else await sampleSecurity(env,'visit_unavailable',path);
     }
     const jar = request.headers.get('Cookie') || '';
-    const resume = jar.includes(ENTRY_COOKIE+'=') ? 'visit' : jar.includes('__Host-lab_account=') ? 'session' : '';
+    const resume = OWNER_PORTAL ? '' : jar.includes(ENTRY_COOKIE+'=') ? 'visit' : jar.includes('__Host-lab_account=') ? 'session' : '';
     const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY)
       .replace('<body ', '<body data-resume="'+resume+'" ');
     // The retired one-hour cookie from the previous site can never authorize a request here.

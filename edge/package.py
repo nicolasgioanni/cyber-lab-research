@@ -1,4 +1,5 @@
 """Package reviewed documents inside the gate and give presentation assets immutable URLs."""
+import argparse
 import hashlib
 import json
 import re
@@ -75,29 +76,38 @@ def assets_for_release():
     return urls, files
 
 
-def package(output):
+def package(output, *, owner=False):
+    # Only the public build is a Pages project. A separate Worker may serve the
+    # owner host. Its static asset binding never points at the script or HTML.
+    if owner and (ROOT / "dist").resolve() in (output.resolve(), *output.resolve().parents):
+        raise ValueError("Owner builds must be outside the public Pages directory")
+    site = SITE / "owner" if owner else SITE
+    static = output / "static" if owner else output
     asset_urls, files = assets_for_release()
-    documents = {route: render_document(SITE / name, asset_urls)
-                 for route, name in [("/", "index.html"), ("/entry", "entry.html"), ("/exit", "exit.html")]}
-    documents.update({route: render_document(SITE / (route[1:] + ".html"), asset_urls)
-                      for route in (*POLICY_TITLES, "/login", "/signup", "/dashboard", "/review", "/private-shell")})
-    for route in ("/entry", "/login", "/signup"):
+    routes = [*POLICY_TITLES, "/login", "/dashboard", "/review", "/private-shell"]
+    if not owner:
+        routes.append("/signup")
+    documents = {route: render_document(site / (route[1:] + ".html"), asset_urls)
+                 for route in ["/entry", "/exit", *routes]}
+    if not owner:
+        documents["/"] = render_document(site / "index.html", asset_urls)
+    for route in ("/entry", "/login") if owner else ("/entry", "/login", "/signup"):
         if documents[route].count("__TURNSTILE_SITEKEY__") != 1:
             raise ValueError(f"{route} must have exactly one widget site key placeholder")
 
-    output.mkdir(parents=True, exist_ok=True)
-    allowed = set(files) | OUTPUT_FILES
-    stale = [p for p in output.rglob("*") if p.is_file() and p.relative_to(output).as_posix() not in allowed]
+    static.mkdir(parents=True, exist_ok=True)
+    allowed = set(files) if owner else set(files) | OUTPUT_FILES
+    stale = [p for p in static.rglob("*") if p.is_file() and p.relative_to(static).as_posix() not in allowed]
     # Rebuild outputs from previous releases without accepting arbitrary static files.
     known_assets = set(ASSETS) | {"portrait.png", "study.js", "study.css"}
     for path in stale:
-        if path.parent != output / "assets" or RELEASE_HASH.sub("", path.name) not in known_assets:
+        if path.parent != static / "assets" or RELEASE_HASH.sub("", path.name) not in known_assets:
             raise ValueError(f"Unexpected file {path}. Use a fresh output directory.")
     for path in stale:
         path.unlink()
-    (output / "assets").mkdir(exist_ok=True)
+    (static / "assets").mkdir(exist_ok=True)
     for filename, data in files.items():
-        (output / filename).write_bytes(data)
+        (static / filename).write_bytes(data)
 
     schema = []
     for filename in ("account-schema.sql", "schema.sql", "monitor-schema.sql"):
@@ -110,7 +120,7 @@ def package(output):
         if statement.strip():
             raise ValueError(f"Incomplete SQL in {filename}")
     source = (ROOT / "edge/worker.mjs").read_text()
-    for name, value in [("DOCUMENTS", documents), ("POLICY_ROUTES", list(POLICY_TITLES)), ("REVISION", POLICY_REVISION), ("SCHEMA", schema), ("ASSETS", asset_urls)]:
+    for name, value in [("OWNER_PORTAL", owner), ("DOCUMENTS", documents), ("POLICY_ROUTES", list(POLICY_TITLES)), ("REVISION", POLICY_REVISION), ("SCHEMA", schema), ("ASSETS", asset_urls)]:
         marker = f"/* PACK:{name} */ null"
         if source.count(marker) != 1:
             raise ValueError(f"Worker pack marker missing or ambiguous: {name}")
@@ -120,6 +130,9 @@ def package(output):
         if source.count(placeholder) != 1:
             raise ValueError(f"Expected one {marker} insertion")
         source = source.replace(placeholder, (ROOT / "edge" / filename).read_text())
+    if owner:
+        (output / "owner.mjs").write_text(source)
+        return
     (output / "_worker.js").write_text(source)
     (output / "_routes.json").write_text(json.dumps({"version": 1, "include": ["/*"], "exclude": []}) + "\n")
     (output / "404.html").write_text("<!doctype html><html lang=en><meta charset=utf-8><title>Lab temporarily unavailable</title><h1>Lab temporarily unavailable</h1><p>Admission checks are unavailable. Please try again later.</p></html>\n")
@@ -127,4 +140,8 @@ def package(output):
 
 
 if __name__ == "__main__":
-    package(Path(sys.argv[1]) if len(sys.argv) == 2 else ROOT / "dist")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--owner", action="store_true", help="build the isolated owner Worker")
+    args = parser.parse_args()
+    package(args.output or ROOT / (".local/owner" if args.owner else "dist"), owner=args.owner)

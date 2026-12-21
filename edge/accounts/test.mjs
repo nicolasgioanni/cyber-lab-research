@@ -7,6 +7,7 @@ import { Database } from '../local-db.mjs';
 import { deviceSignals, accountApi, lookupSessionBinding, pruneAccounts, issueSessionChallenge } from './accounts.mjs';
 
 const host = 'lab.nicolasmgioanni.dev', origin = 'https://' + host;
+const ownerOrigin = 'https://owner.' + host;
 const revision = 'test.revision';
 const bytes = value => Buffer.from(value).toString('base64url');
 const sha = value => createHash('sha256').update(value).digest();
@@ -17,8 +18,8 @@ function browserKey() {
   const pair = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
   const jwk = pair.publicKey.export({format:'jwk'});
   const raw = Buffer.concat([Buffer.from([4]),Buffer.from(jwk.x,'base64url'),Buffer.from(jwk.y,'base64url')]);
-  return {publicKey:raw.toString('base64'),keyId:sha(raw).toString('hex'),headers(nonce, method, route, body) {
-    const message = JSON.stringify(['lab-session-v1',nonce,method,origin + route,sha(body).toString('hex')]);
+  return {publicKey:raw.toString('base64'),keyId:sha(raw).toString('hex'),headers(nonce, method, route, body, scope=origin) {
+    const message = JSON.stringify(['lab-session-v1',nonce,method,scope + route,sha(body).toString('hex')]);
     return {'X-Lab-Nonce':nonce,'X-Lab-Signature':sign('sha256',Buffer.from(message),
       {key:pair.privateKey,dsaEncoding:'ieee-p1363'}).toString('base64')};
   }};
@@ -36,8 +37,8 @@ function authenticator() {
       return {id:bytes(id),rawId:bytes(id),type:'public-key',clientExtensionResults:{},
         response:{clientDataJSON:bytes(client),attestationObject:bytes(object),transports:['internal']}};
     },
-    login(opts, handle, count = 1, flags = 0x05) {
-      const client = JSON.stringify({origin,type:'webauthn.get',challenge:opts.challenge});
+    login(opts, handle, count = 1, flags = 0x05, scope=origin) {
+      const client = JSON.stringify({origin:scope,type:'webauthn.get',challenge:opts.challenge});
       const countBytes = Buffer.alloc(4);
       countBytes.writeUInt32BE(count);
       const header = Buffer.concat([sha(host),Buffer.from([flags]),countBytes]);
@@ -51,16 +52,16 @@ function authenticator() {
 function harness(onLogout, policy=revision, service={accountApi, lookupSessionBinding, issueSessionChallenge}) {
   const db = new Database(), browser = browserKey();
   db.engine.exec(schema);
-  const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret'};
+  const env = {LAB_EVENTS:db,TURNSTILE_SECRET_KEY:'local-test-secret',testOrigin:origin};
   const provider = async (url, init) => {
     assert.equal(url,'https://challenges.cloudflare.com/turnstile/v0/siteverify');
     assert.equal(init.body.get('secret'),env.TURNSTILE_SECRET_KEY);
     const action = init.body.get('response').split('.')[0];
-    return Response.json({success:true,hostname:host,action});
+    return Response.json({success:true,hostname:env.testBotHost ?? new URL(env.testOrigin).hostname,action});
   };
   async function post(route, data, cookies = '', rev = policy, extra = {}) {
-    const request = new Request(origin + '/api/accounts/' + route,{method:'POST',
-      headers:{origin,'Content-Type':'application/json',cookie:cookies,...extra},body:JSON.stringify(data)});
+    const request = new Request(env.testOrigin + '/api/accounts/' + route,{method:'POST',
+      headers:{origin:env.testOrigin,'Content-Type':'application/json',cookie:cookies,...extra},body:JSON.stringify(data)});
     if (env.testDevice) {
       request.cf = structuredClone(env.testDevice.cf);
       request.headers.set('CF-Connecting-IP',env.testDevice.ip);
@@ -74,10 +75,10 @@ function harness(onLogout, policy=revision, service={accountApi, lookupSessionBi
   function start(kind, other = {}) {
     return post(kind + '/options',{label:'Example Researcher',publicKey:browser.publicKey,policyRevision:policy,token:'lab_' + kind + '.' + randomUUID(),...other});
   }
-  const binding = cookie => service.lookupSessionBinding(new Request(origin + '/dashboard',{headers:{cookie}}),env,policy);
+  const binding = cookie => service.lookupSessionBinding(new Request(env.testOrigin + '/dashboard',{headers:{cookie}}),env,policy);
   async function challenge(cookie) {
-    return service.issueSessionChallenge(new Request(origin + '/api/session/challenge',{method:'POST',
-      headers:{cookie,origin,'Content-Type':'application/json'},body:'{}'}),env,policy);
+    return service.issueSessionChallenge(new Request(env.testOrigin + '/api/session/challenge',{method:'POST',
+      headers:{cookie,origin:env.testOrigin,'Content-Type':'application/json'},body:'{}'}),env,policy);
   }
   return {db,env,post,start,binding,challenge,browser};
 }
@@ -99,7 +100,8 @@ async function signIn(h, auth, handle, count, flags) {
   const start = await h.start('login');
   assert.equal(start.status,200);
   assert.equal(start.body.userVerification,'required');
-  return h.post('login/verify',{credential:auth.login(start.body,handle,count,flags)},start.cookie);
+  assert.equal(start.body.rpId,host);
+  return h.post('login/verify',{credential:auth.login(start.body,handle,count,flags,h.env.testOrigin)},start.cookie);
 }
 
 test('verified registration is pending; only an approved passkey can open a session, revocation is immediate',async () => {
@@ -429,6 +431,106 @@ test('only edge-verified TLS identities and usable network signals qualify',asyn
   assert.equal((await deviceSignals(req)).fingerprint,null);
 });
 
+test('owner preflight needs explicit enablement, exact origin, matching device, network and current user verification',async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const db=h.db.engine, env=h.env;
+  const verified=()=>db.prepare("SELECT verified_at FROM owner_devices WHERE slot='mac'").get().verified_at;
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(id);
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint) VALUES('mac',?),('iphone',?)")
+    .run('a'.repeat(64),'b'.repeat(64));
+  const existing=await signIn(h,auth,handle,0);
+  assert.equal(existing.status,200);
+  const issuedPublic=await h.start('login');
+  env.testOrigin=ownerOrigin;
+  env.testDevice=device();
+  assert.equal(await h.binding(existing.cookie),null);
+  assert.equal((await h.start('login')).status,403);
+  env.LAB_OWNER_PREFLIGHT='enabled';
+  assert.equal((await h.start('register')).status,403);
+  assert.equal((await h.post('register/verify',{})).status,403);
+  env.testBotHost=host;
+  assert.equal((await h.start('login')).status,403);
+  delete env.testBotHost;
+  for (const invalid of [null,device('c'),device('a','bad')]) {
+    env.testDevice=invalid;
+    assert.equal((await h.start('login')).status,403);
+  }
+  env.testDevice=device();
+  const verify=(start,scope=ownerOrigin,flags=5)=>h.post('login/verify',
+    {credential:auth.login(start.body,handle,1,flags,scope)},start.cookie);
+  assert.equal((await verify(issuedPublic)).status,403);
+  const wrongOrigin=await h.start('login');
+  assert.equal((await verify(wrongOrigin,origin)).status,403);
+  assert.equal((await verify(wrongOrigin,'https://other.'+host)).status,403);
+  assert.equal((await verify(wrongOrigin,ownerOrigin,1)).status,403);
+  for (const changed of [device('b'),device('a','192.0.2.8')]) {
+    const start=await h.start('login');
+    env.testDevice=changed;
+    assert.equal((await verify(start)).status,403);
+    env.testDevice=device();
+  }
+  const bound=await h.start('login');
+  env.testOrigin=origin;
+  assert.equal((await verify(bound,origin)).status,403);
+  env.testOrigin=ownerOrigin;
+  delete env.LAB_OWNER_PREFLIGHT;
+  assert.equal((await verify(bound)).status,403);
+  assert.equal(verified(),null);
+  env.LAB_OWNER_PREFLIGHT='enabled';
+  const result=await verify(bound);
+  assert.equal(result.status,200);
+  assert.deepEqual(result.body,{preflight:true});
+  assert.equal(result.headers.get('X-Lab-Preflight'),'1');
+  assert.equal(result.cookie,'');
+  assert.ok(verified());
+  assert.equal(db.prepare('SELECT counter FROM account_requests WHERE id=?').get(id).counter,1);
+  assert.equal((await verify(bound)).status,403);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM account_sessions').get().n,1);
+  assert.throws(()=>db.exec("UPDATE owner_device_policy SET mode='enforced'"));
+  env.testOrigin=origin;
+  assert.ok(await h.binding(existing.cookie));
+});
+
+test('public and owner hosts reject each other’s sign-ins and issued sessions after cutover',async () => {
+  const h=harness(), owner=authenticator(), guest=authenticator();
+  const a=await makeAccount(h,owner), b=await makeAccount(h,guest);
+  const db=h.db.engine, env=h.env;
+  db.exec("UPDATE account_requests SET status='active'");
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(a.id);
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint) VALUES('mac',?),('iphone',?)")
+    .run('a'.repeat(64),'b'.repeat(64));
+  env.testOrigin=ownerOrigin;
+  env.LAB_OWNER_PREFLIGHT='enabled';
+  for (const slot of ['a','b']) {
+    env.testDevice=device(slot);
+    assert.deepEqual((await signIn(h,owner,a.handle,0)).body,{preflight:true});
+  }
+  assert.equal((await signIn(h,guest,b.handle,0)).status,403);
+  const late=await h.start('login');
+  db.exec("UPDATE owner_device_policy SET mode='enforced'");
+  assert.equal((await h.post('login/verify',{credential:owner.login(late.body,a.handle,0,5,ownerOrigin)},late.cookie)).status,403);
+  assert.equal((await signIn(h,guest,b.handle,0)).status,403);
+  assert.equal(db.prepare('SELECT count(*) n FROM guest_session_tickets').get().n,1);
+  const session=await signIn(h,owner,a.handle,0);
+  assert.equal(session.status,200);
+  assert.equal((await h.binding(session.cookie)).id,a.id);
+  env.testOrigin=origin;
+  assert.equal(await h.binding(session.cookie),null);
+  assert.equal((await h.challenge(session.cookie)).status,401);
+  assert.equal((await signIn(h,owner,a.handle,0)).status,403);
+  const member=await signIn(h,guest,b.handle,0);
+  assert.equal(member.status,200);
+  assert.equal((await h.binding(member.cookie)).id,b.id);
+  env.testOrigin=ownerOrigin;
+  assert.equal(await h.binding(member.cookie),null);
+  assert.equal((await h.challenge(member.cookie)).status,401);
+  assert.equal((await h.binding(session.cookie)).id,a.id);
+  db.exec("UPDATE owner_device_policy SET mode='staged'");
+  assert.equal(await h.binding(session.cookie),null);
+  env.testOrigin=origin;
+  assert.equal((await signIn(h,owner,a.handle,0)).status,200);
+});
+
 test('packaged worker stages two enrollments, rejects third device and network handoff, then revokes atomically',async t => {
   const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs');
   const {join}=await import('node:path'), {tmpdir}=await import('node:os');
@@ -437,9 +539,14 @@ test('packaged worker stages two enrollments, rejects third device and network h
   const {localAdmissionLimiter}=await import('../local-limiter.mjs');
   const temp=mkdtempSync(join(tmpdir(),'lab-owner-'));
   t.after(()=>rmSync(temp,{recursive:true,force:true}));
-  execFileSync('python3',['edge/package.py',temp],{cwd:fileURLToPath(new URL('../../',import.meta.url))});
-  writeFileSync(join(temp,'worker.mjs'),readFileSync(join(temp,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,LabAccounts};');
-  const {handle:request, POLICY_REVISION:rev, LabAccounts}=await import(pathToFileURL(join(temp,'worker.mjs')));
+  async function packaged(owner=false) {
+    const out=join(temp,owner?'owner':'public');
+    execFileSync('python3',['edge/package.py',out,...(owner?['--owner']:[])],{cwd:fileURLToPath(new URL('../../',import.meta.url))});
+    writeFileSync(join(out,'worker.mjs'),readFileSync(join(out,owner?'owner.mjs':'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,LabAccounts};');
+    return import(pathToFileURL(join(out,'worker.mjs')));
+  }
+  const {handle:request, POLICY_REVISION:rev, LabAccounts}=await packaged();
+  const {handle:ownerRequest}=await packaged(true);
   const h=harness(undefined,rev,LabAccounts), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
   const db=h.db.engine, env=h.env;
   env.LAB_ADMISSION_LIMITER=localAdmissionLimiter();
@@ -450,18 +557,19 @@ test('packaged worker stages two enrollments, rejects third device and network h
   const send=async(session,path,value)=>{
     const challenge=await (await h.challenge(session.cookie)).json();
     const method=value?'POST':'GET',body=value?JSON.stringify(value):undefined;
-    const headers={'CF-Connecting-IP':env.testDevice.ip,Origin:origin,Cookie:session.cookie,
-      'Content-Type':'application/json',...h.browser.headers(challenge.nonce,method,path,body||'')};
-    const req=new Request(origin+path,{method,body,headers});
+    const headers={'CF-Connecting-IP':env.testDevice.ip,Origin:env.testOrigin,Cookie:session.cookie,
+      'Content-Type':'application/json',...h.browser.headers(challenge.nonce,method,path,body||'',env.testOrigin)};
+    const req=new Request(env.testOrigin+path,{method,body,headers});
     req.cf=env.testDevice.cf;
-    return request(req,env);
+    return env.testOrigin===origin ? request(req,env) : ownerRequest(req,env);
   };
-  const login=async letter=>{
+  const denied=async letter=>{
     env.testDevice=device(letter);
-    return signIn(h,auth,handle,0);
+    assert.equal((await h.start('login')).status,403);
   };
   const ready=async letter=>{
-    const session=await login(letter);
+    env.testDevice=device(letter);
+    const session=await signIn(h,auth,handle,0);
     assert.equal(session.status,200);
     return session;
   };
@@ -476,14 +584,19 @@ test('packaged worker stages two enrollments, rejects third device and network h
   assert.equal((await send(staged,revoke,{slot:'iphone'})).status,409);
   const phoneBefore=await ready('b');
   assert.equal((await (await send(phoneBefore,check)).json()).current,'iphone');
+  // The public diagnostics cannot qualify a device for the owner-host cutover.
+  assert.throws(enforce);
+  env.testOrigin=ownerOrigin;
+  env.LAB_OWNER_PREFLIGHT='enabled';
+  for (const letter of ['a','b']) assert.deepEqual((await ready(letter)).body,{preflight:true});
   enforce();
   assert.equal((await h.challenge(staged.cookie)).status,401);
   assert.equal((await h.challenge(phoneBefore.cookie)).status,401);
-  assert.equal((await login('c')).status,403);
+  await denied('c');
   env.testDevice=device('b');
   const stale=await h.start('login');
   env.testDevice.ip='192.0.2.2';
-  assert.equal((await h.post('login/verify',{credential:auth.login(stale.body,handle,0)},stale.cookie)).status,403);
+  assert.equal((await h.post('login/verify',{credential:auth.login(stale.body,handle,0,5,ownerOrigin)},stale.cookie)).status,403);
   const moved=await ready('b'), otherProfile=await ready('b'), late=await h.start('login');
   assert.equal((await send(moved,queue)).status,200);
   env.testDevice.ip='2001:db8::100';
@@ -492,7 +605,7 @@ test('packaged worker stages two enrollments, rejects third device and network h
   assert.equal((await h.challenge(otherProfile.cookie)).status,401);
   assert.equal(db.prepare("SELECT count(*) n FROM access_events WHERE event='owner_network_changed' AND ip='2001:db8::100'").get().n,1);
   env.testDevice=device('b');
-  assert.equal((await h.post('login/verify',{credential:auth.login(late.body,handle,0)},late.cookie)).status,403);
+  assert.equal((await h.post('login/verify',{credential:auth.login(late.body,handle,0,5,ownerOrigin)},late.cookie)).status,403);
   const mismatch=await ready('b');
   env.testDevice=device('a');
   assert.equal((await send(mismatch,'/api/session/activity',{})).status,401);
@@ -500,16 +613,17 @@ test('packaged worker stages two enrollments, rejects third device and network h
   assert.equal((await send(mac,revoke,{slot:'mac'})).status,409);
   const opts=await (await send(mac,revoke,{slot:'iphone'})).json();
   assert.equal(opts.userVerification,'required');
-  const confirmation={slot:'iphone',challenge:opts.challenge,credential:auth.login(opts,handle,0)};
-  assert.equal((await send(mac,revoke,{...confirmation,credential:auth.login(opts,handle,0,1)})).status,400);
+  const confirmation={slot:'iphone',challenge:opts.challenge,credential:auth.login(opts,handle,0,5,ownerOrigin)};
+  assert.equal((await send(mac,revoke,{...confirmation,credential:auth.login(opts,handle,0,5,origin)})).status,400);
+  assert.equal((await send(mac,revoke,{...confirmation,credential:auth.login(opts,handle,0,1,ownerOrigin)})).status,400);
   assert.equal((await send(mac,revoke,confirmation)).status,200);
   assert.equal((await send(mac,revoke,confirmation)).status,409);
   assert.equal((await h.challenge(phone.cookie)).status,401);
   assert.equal((await send(mac,queue)).status,200);
-  assert.equal((await login('b')).status,403);
-  assert.equal((await login('c')).status,403);
+  await denied('b');
+  await denied('c');
   enroll('iphone','c');
-  assert.equal((await login('c')).status,200);
+  await ready('c');
 });
 
 test('grant and session cleanup follows assignment, transfer and removal of the owner seat', async () => {
@@ -532,4 +646,44 @@ test('grant and session cleanup follows assignment, transfer and removal of the 
   assert.equal(await h.binding(current.cookie),null);
   assert.equal((await signIn(h,right,b.handle,0)).body.code,'renewal_requested');
   assert.deepEqual(tickets(),[]);
+});
+
+test('device verification must be recent, never in the future, and from the current owner',async () => {
+  const h=harness(), apple=authenticator(), backup=authenticator();
+  const primary=await makeAccount(h,apple), recovery=await makeAccount(h,backup);
+  const db=h.db.engine, env=h.env;
+  db.exec("UPDATE account_requests SET status='active'");
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint) VALUES('mac',?),('iphone',?)")
+    .run('a'.repeat(64),'b'.repeat(64));
+  const seen=()=>db.prepare('SELECT count(*) n FROM owner_devices WHERE verified_at IS NOT NULL').get().n;
+  const resetClock=()=>db.exec('UPDATE owner_devices SET verified_at=unixepoch()');
+  const activate=()=>db.exec("UPDATE owner_device_policy SET mode='enforced'");
+  const assign=db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)');
+  resetClock();
+  assign.run(primary.id);
+  assert.equal(seen(),0);
+  resetClock();
+  db.exec(schema);
+  assert.equal(seen(),2);
+  for (const timestamp of ['unixepoch()-3600','unixepoch()+3600',"'invalid'"]) {
+    db.exec("UPDATE owner_devices SET verified_at="+timestamp+" WHERE slot='iphone'");
+    assert.throws(activate,/Verify both devices/);
+  }
+  resetClock();
+  env.LAB_OWNER_PREFLIGHT='enabled';
+  env.testOrigin=ownerOrigin;
+  env.testDevice=device();
+  const pending=await h.start('login');
+  assert.equal(pending.status,200);
+  db.prepare('UPDATE account_owner SET account_id=? WHERE singleton=1').run(recovery.id);
+  assert.equal(seen(),0);
+  assert.throws(activate,/Verify both devices/);
+  const credential=backup.login(pending.body,recovery.handle,0,5,ownerOrigin);
+  assert.equal((await h.post('login/verify',{credential},pending.cookie)).status,403);
+  assert.equal(seen(),0);
+  assert.deepEqual((await signIn(h,backup,recovery.handle,0)).body,{preflight:true});
+  assert.equal(seen(),1);
+  db.exec('DELETE FROM account_owner');
+  assert.equal(seen(),0);
+  assert.equal(db.prepare('SELECT count(*) n FROM owner_devices').get().n,2);
 });

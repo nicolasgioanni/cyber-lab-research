@@ -90,7 +90,8 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
       return prompt ? prompt(options) : new PublicKeyCredential();
     };
   }
-  const location = {hash:'',replace() {},reload() {}};
+  const redirects = [];
+  const location = {hash:'',reloads:0,replace(path) { redirects.push(path); },reload() { this.reloads++; }};
   runInNewContext(script, {window,document,location,navigator,PublicKeyCredential,AbortController,AbortSignal,
     Date:Clock, performance:{now:()=>tick}, DOMException, setTimeout:setTimer, clearTimeout:id=>timers.delete(id),
     async fetch(path,request) {
@@ -98,7 +99,7 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
       calls.push({path,payload});
       return respond(path,payload);
     }});
-  return {get,window,document,calls,ceremonies,widgetChecks:()=>checks,now:()=>now,flush,advance,
+  return {get,window,document,calls,ceremonies,location,redirects,widgetChecks:()=>checks,now:()=>now,flush,advance,
     checkBrowser() { widget.callback('synthetic token'); },
     inputLabel(value) {
       get('request-label').value = value;
