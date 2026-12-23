@@ -27,10 +27,12 @@
   let passkeyTimer;
   let passkeyPrompt;
   let widget;
+  let generation = 0;
   let phase = 'checking';
   let timer;
   let retryAt = 0;
   let ownerAttemptSent = false;
+  let admissionRejected = false;
   let retryTimer;
   const retryLabel = retry.textContent;
 
@@ -62,6 +64,7 @@
   });
 
   function clearWidget() {
+    generation++;
     clearTimeout(timer);
     if (widget !== undefined) window.turnstile?.remove(widget);
     widget = undefined;
@@ -127,7 +130,9 @@
   }
 
   function showWidget() {
-    if (phase !== 'checking') return;
+    if (phase !== 'checking' || widget !== undefined) return;
+    const attempt = generation;
+    const current = () => attempt === generation;
     try {
       widget = window.turnstile.render(widgetHost, {
         sitekey: document.body.dataset.sitekey, action: register ? 'lab_register' : 'lab_login',
@@ -135,19 +140,29 @@
         theme: document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
         retry: 'never', 'response-field': false, 'refresh-expired': 'never',
         callback(value) {
-          if (phase !== 'checking') return;
+          if (!current() || phase !== 'checking') return;
+          if (typeof value !== 'string' || !value || value.length > 2048) {
+            fail('The browser check could not finish. Try again.');
+            return;
+          }
           clearTimeout(timer);
           token = value;
           phase = 'ready';
+          if (!register) {
+            // Let render finish before removing its widget. Only a form
+            // submission may invoke the authenticator, even after a retry.
+            Promise.resolve().then(() => { if (current()) prepareLogin(); });
+            return;
+          }
           status.textContent = 'Browser check complete.';
           primary.disabled = false;
         },
-        'expired-callback'() { if (phase === 'ready') fail('The browser check expired. Run a fresh check to continue.'); },
+        'expired-callback'() { if (current() && phase === 'ready') fail('The browser check expired. Run a fresh check to continue.'); },
         'error-callback'() {
-          if (phase === 'checking' || phase === 'ready') fail('The browser check could not finish. Try again.');
+          if (current()) fail('The browser check could not finish. Try again.');
           return true;
         },
-        'unsupported-callback'() { fail('This browser could not complete the check. Try a current browser.'); }
+        'unsupported-callback'() { if (current()) fail('This browser could not complete the check. Try a current browser.'); }
       });
     } catch { fail('The browser check could not start. Try again.'); }
   }
@@ -162,7 +177,7 @@
     phase = 'checking';
     primary.hidden = false;
     primary.disabled = true;
-    primary.textContent = 'Continue';
+    primary.textContent = register ? 'Continue' : passkeyLabel;
     retry.hidden = true;
     status.textContent = 'Cloudflare is checking your browser…';
     widgetHost.hidden = false;
@@ -175,7 +190,10 @@
     script.id = 'account-widget-script';
     script.async = true;
     script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=labAccountCheckReady';
-    script.addEventListener('error', () => fail('Cloudflare could not be reached. Check your connection and try again.'), {once:true});
+    const attempt = generation;
+    script.addEventListener('error', () => {
+      if (attempt === generation) fail('Cloudflare could not be reached. Check your connection and try again.');
+    }, {once:true});
     document.head.append(script);
   }
 
@@ -230,6 +248,12 @@
   async function checkResponse(result) {
     if (result.ok) return;
     if (result.status === 401) {
+      // An automatic request must not cause a reload loop on a rejected visit.
+      if (!register && phase === 'requesting') {
+        admissionRejected = true;
+        retry.textContent = 'Restart sign-in';
+        throw Error('Your access check expired. Restart sign-in to review the notice again.');
+      }
       renewAdmission();
       throw Error('Review the access notice again to continue.');
     }
@@ -280,8 +304,16 @@
 
   window.addEventListener('focus', checkPasskeyDeadline);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) checkPasskeyDeadline();
+    if (!document.hidden) {
+      prepareLogin();
+      checkPasskeyDeadline();
+    }
   });
+
+  function prepareLogin() {
+    if (action !== 'login' || phase !== 'ready' || document.hidden) return;
+    prepare().catch(handleError);
+  }
 
   async function prepare() {
     if (Number(document.body.dataset.deadline) <= Date.now()) { renewAdmission(); return; }
@@ -301,8 +333,10 @@
     widgetHost.hidden = true;
     status.textContent = 'Preparing your passkey request…';
     if (!register) payload.publicKey = await window.labBrowserSession.createLoginKey();
+    if (phase !== 'requesting') return;
     const started = {wall: Date.now(), tick: performance.now()};
     const result = await post('/api/accounts/' + action + '/options', payload);
+    if (phase !== 'requesting') return;
     await checkResponse(result);
     const raw = await result.json();
     if (phase !== 'requesting') return;
@@ -322,7 +356,7 @@
     primary.textContent = passkeyLabel;
     primary.disabled = false;
     status.textContent = 'Continue with your device or password manager.';
-    primary.focus({preventScroll: true});
+    if (register || document.activeElement === document.body) primary.focus({preventScroll: true});
   }
 
   async function finish() {
@@ -330,7 +364,7 @@
     phase = 'prompting';
     primary.disabled = true;
     status.textContent = 'Waiting for your passkey…';
-    // Open the browser ceremony directly from this second click, including in Safari.
+    // Keep the browser ceremony directly inside the user's passkey action.
     const prompt = new AbortController();
     passkeyPrompt = prompt;
     const ceremony = {publicKey: options, signal: prompt.signal};
@@ -371,25 +405,24 @@
     }
   }
 
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    try {
-      if (phase === 'ready') await prepare();
-      else if (phase === 'prepared') await finish();
-    } catch (error) {
-      if (error.name === 'NotAllowedError' || error.name === 'AbortError') {
-        fail('The passkey step was cancelled or timed out. Start a fresh check to try again.');
-      } else if (error.name === 'InvalidStateError') {
-        fail('Your device already has this passkey. Open Sign in to use it or try a different passkey.');
-      } else {
-        fail(error.name === 'Error' ? error.message : 'The account request was interrupted. Check your connection and try again.');
-      }
+  function handleError(error) {
+    if (error.name === 'NotAllowedError' || error.name === 'AbortError') {
+      fail('The passkey step was cancelled or timed out. Start a fresh check to try again.');
+    } else if (error.name === 'InvalidStateError') {
+      fail('Your device already has this passkey. Open Sign in to use it or try a different passkey.');
+    } else {
+      fail(error.name === 'Error' ? error.message : 'The account request was interrupted. Check your connection and try again.');
     }
+  }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (register && phase === 'ready') prepare().catch(handleError);
+    else if (phase === 'prepared') finish().catch(handleError);
   });
   retry.addEventListener('click', () => {
-    if (ownerAttemptSent) {
-      if (phase === 'failed' && retryAt <= Date.now()) renewAdmission();
-    } else start();
+    if (phase !== 'failed' || retryAt > Date.now()) return;
+    if (ownerAttemptSent || admissionRejected) renewAdmission();
+    else start();
   });
   window.addEventListener('focus', refreshRetry);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRetry(); });

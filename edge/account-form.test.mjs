@@ -23,10 +23,114 @@ async function prepare(action, respond = () => options(action)) {
   if (action === 'register') {
     ui.inputLabel('Fixture alias');
     ui.get('request-terms').checked = true;
-  }
-  await ui.submit();
+    await ui.submit();
+  } else await ui.flush();
   return ui;
 }
+
+test('login prepares once on browser success and waits for a user action before requesting a passkey', async () => {
+  let release;
+  const ui = accountPage({respond: path => path.endsWith('/options')
+    ? new Promise(resolve => { release = resolve; }) : Response.json({status:'active'})});
+  const button = ui.get('account-submit');
+  const check = ui.widget();
+  assert.equal(button.textContent, 'Use passkey');
+  assert.ok(button.disabled);
+  await ui.submit();
+  assert.equal(ui.calls.length, 0);
+  check.callback('first token');
+  check.callback('duplicate');
+  await ui.flush();
+  ui.foreground();
+  await ui.submit();
+  assert.ok(button.disabled);
+  assert.deepEqual(ui.calls, [{path:'/api/accounts/login/options',
+    payload:{token:'first token',publicKey:'synthetic public key'}}]);
+  assert.deepEqual(ui.ceremonies, []);
+  release(options('login'));
+  await ui.flush();
+  check['expired-callback']();
+  check['error-callback']();
+  check.callback('late duplicate');
+  await ui.flush();
+  assert.equal(button.disabled, false);
+  assert.equal(ui.calls.length, 1);
+  assert.deepEqual(ui.ceremonies, []);
+  assert.deepEqual(ui.redirects, []);
+  await ui.submit();
+  assert.deepEqual(ui.ceremonies, ['login']);
+  assert.deepEqual(ui.calls.map(c => c.path), ['/api/accounts/login/options','/api/accounts/login/verify']);
+  assert.deepEqual(ui.redirects, ['/dashboard']);
+});
+
+test('a hidden tab waits, discards expired checks and ignores callbacks from an earlier attempt', async () => {
+  const ui = accountPage({respond: () => options('login')});
+  ui.document.hidden = true;
+  const stale = ui.widget();
+  stale.callback('old token');
+  await ui.flush();
+  assert.equal(ui.calls.length, 0);
+  stale['expired-callback']();
+  ui.clickRetry();
+  stale.callback('late success');
+  stale['unsupported-callback']();
+  ui.checkBrowser('fresh token');
+  await ui.flush();
+  assert.equal(ui.calls.length, 0);
+  ui.foreground();
+  ui.foreground();
+  await ui.flush();
+  assert.deepEqual(ui.calls.map(c => c.payload.token), ['fresh token']);
+  assert.equal(ui.ceremonies.length, 0);
+});
+
+test('failed or missing browser proof cannot prepare a passkey or start a reload loop', async () => {
+  for (const token of ['', null, 'x'.repeat(2049)]) {
+    const ui = accountPage({respond: () => options('login')});
+    ui.checkBrowser(token);
+    await ui.submit();
+    assert.equal(ui.calls.length, 0);
+    assert.equal(ui.get('account-retry').hidden, false);
+  }
+  for (const status of [401,403]) {
+    const ui = await prepare('login', () => new Response(null,{status}));
+    assert.ok(ui.get('account-submit').disabled);
+    assert.equal(ui.get('account-retry').hidden, false);
+    assert.equal(ui.location.reloads, 0);
+    assert.equal(ui.calls.length, 1);
+    assert.equal(ui.ceremonies.length, 0);
+    assert.deepEqual(ui.redirects, []);
+    ui.clickRetry();
+    assert.equal(ui.location.reloads, status === 401 ? 1 : 0);
+  }
+});
+
+test('leaving during preparation does not post a late request', async () => {
+  const ui = accountPage({respond: () => options('login')});
+  let release;
+  ui.window.labBrowserSession.createLoginKey = () => new Promise(resolve => { release = resolve; });
+  ui.checkBrowser();
+  await ui.flush();
+  ui.window.dispatchEvent(new Event('pagehide'));
+  release('late key');
+  await ui.flush();
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.ceremonies.length, 0);
+});
+
+test('signup still waits for Continue with a valid label and checked terms', async () => {
+  const ui = accountPage({action:'register',respond: () => options('register')});
+  ui.inputLabel('Test applicant');
+  ui.get('request-terms').checked = true;
+  ui.checkBrowser();
+  await ui.flush();
+  ui.foreground();
+  assert.equal(ui.get('account-submit').textContent, 'Continue');
+  assert.equal(ui.calls.length, 0);
+  await ui.submit();
+  assert.deepEqual(ui.calls.map(c => c.path), ['/api/accounts/register/options']);
+  assert.equal(ui.ceremonies.length, 0);
+});
 
 for (const [action, prompt] of [['login', 'Use passkey'], ['register', 'Create passkey']]) {
   test(action + ' clears stale options, preserves the form and can start again', async () => {
@@ -45,8 +149,10 @@ for (const [action, prompt] of [['login', 'Use passkey'], ['register', 'Create p
     }
     ui.clickRetry();
     ui.checkBrowser();
-    if (action === 'register') ui.get('request-terms').checked = true;
-    await ui.submit();
+    if (action === 'register') {
+      ui.get('request-terms').checked = true;
+      await ui.submit();
+    } else await ui.flush();
     assert.equal(primary.disabled, false);
     assert.equal(primary.textContent, prompt);
     assert.equal(ui.calls.length, 2);
@@ -98,14 +204,14 @@ test('an expired device prompt cannot submit or replace a newer attempt', async 
     }
   });
   ui.checkBrowser();
-  await ui.submit();
+  await ui.flush();
   await ui.submit();
   assert.equal(oldSignal.aborted, false);
   ui.advance(5000);
   assert.equal(oldSignal.aborted, true);
   ui.clickRetry();
   ui.checkBrowser();
-  await ui.submit();
+  await ui.flush();
   completeOldPrompt({toJSON: () => ({})});
   await ui.flush();
   assert.deepEqual(ui.calls.map(call => call.path), Array(2).fill('/api/accounts/login/options'));

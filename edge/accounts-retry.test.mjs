@@ -9,7 +9,8 @@ async function limitedPage({action = 'login', status = 429, headers} = {}) {
     ui.get('request-terms').checked = true;
   }
   ui.checkBrowser();
-  await ui.submit();
+  if (action === 'register') await ui.submit();
+  else await ui.flush();
   assert.equal(ui.calls.length,1);
   return ui;
 }

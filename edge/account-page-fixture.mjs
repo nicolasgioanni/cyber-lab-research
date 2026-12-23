@@ -49,7 +49,7 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
   };
   get('account-retry').hidden = true;
   get('account-retry').textContent = 'Restart browser check';
-  get('account-submit').textContent = 'Continue';
+  get('account-submit').textContent = action === 'register' ? 'Continue' : 'Use passkey';
 
   const calls = [], ceremonies = [], timers = new Map();
   let tick = 0, timerId = 0, checks = 0, widget;
@@ -100,7 +100,8 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
       return respond(path,payload);
     }});
   return {get,window,document,calls,ceremonies,location,redirects,widgetChecks:()=>checks,now:()=>now,flush,advance,
-    checkBrowser() { widget.callback('synthetic token'); },
+    widget: () => widget,
+    checkBrowser(value = 'synthetic token') { widget.callback(value); },
     inputLabel(value) {
       get('request-label').value = value;
       get('request-label').dispatchEvent(new Event('input'));
