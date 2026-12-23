@@ -75,6 +75,7 @@ def render_variant(*, owner):
         fields = (ROOT / 'signup-fields.html').read_text() if registration else ''
         result = (ROOT / 'signup-result.html').read_text() if registration else ''
         account = dict(ACCOUNT_TITLE=title, ACCOUNT_DESCRIPTION=description, ACTION=action,
+                       ACCOUNT_SUBMIT='Continue' if registration else 'Use passkey',
                        ACCOUNT_FIELDS=fields, ACCOUNT_RESULT=result, ACCOUNT_LINKS=links)
         write(account_template, route + '.html', title, description, account, route)
     for template, title in [('dashboard', 'Dashboard'), ('review', 'Access requests')]:
