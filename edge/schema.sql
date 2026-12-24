@@ -42,10 +42,6 @@ CREATE TABLE IF NOT EXISTS admission_proofs (
   nonce TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS account_owner (
-  account_id TEXT PRIMARY KEY REFERENCES account_requests(id) ON DELETE CASCADE,
-  singleton INTEGER NOT NULL UNIQUE CHECK (singleton = 1)
-);
 -- Owner recovery can also occur in the Cloudflare console. Record a category
 -- without inventing an actor identity or copying account IDs into visitor logs.
 CREATE TRIGGER IF NOT EXISTS observe_owner_assignment AFTER INSERT ON account_owner
@@ -86,13 +82,6 @@ BEGIN
   );
   DELETE FROM account_sessions WHERE account_id IN (OLD.account_id,NEW.account_id);
 END;
-CREATE TABLE IF NOT EXISTS account_review_log (
-  id TEXT PRIMARY KEY,
-  at INTEGER NOT NULL,
-  actor TEXT NOT NULL,
-  target TEXT NOT NULL,
-  decision TEXT NOT NULL CHECK (decision IN ('approve', 'deny', 'revoke'))
-);
 CREATE INDEX IF NOT EXISTS account_review_log_at ON account_review_log(at);
 
 CREATE TABLE IF NOT EXISTS account_review_challenges (
@@ -162,4 +151,39 @@ BEGIN
   SELECT RAISE(ABORT, 'Verify both devices before activation')
     WHERE EXISTS (SELECT 1 FROM owner_devices
                   WHERE typeof(verified_at)<>'integer' OR verified_at>unixepoch());
+END;
+
+-- Versioned separately from the original three-action audit. A confirmation
+-- is valid only for the displayed account state and the selected terms.
+CREATE TABLE IF NOT EXISTS guest_review_challenges (
+  challenge TEXT PRIMARY KEY,
+  session_digest TEXT NOT NULL REFERENCES account_sessions(digest) ON DELETE CASCADE,
+  actor TEXT NOT NULL, target TEXT NOT NULL REFERENCES account_requests(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL CHECK(decision IN ('approve','deny','revoke','end','replace')),
+  snapshot TEXT NOT NULL, terms TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS guest_confirm_session ON guest_review_challenges(session_digest);
+CREATE INDEX IF NOT EXISTS guest_confirm_expiry ON guest_review_challenges(expires_at);
+CREATE TABLE IF NOT EXISTS guest_review_log (
+  id TEXT PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK(decision IN ('approve','deny','revoke','end','replace')),
+  terms TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS guest_actions_at ON guest_review_log(at);
+CREATE INDEX IF NOT EXISTS guest_actions_target ON guest_review_log(target,at);
+CREATE INDEX IF NOT EXISTS legacy_actions_target ON account_review_log(target,at);
+
+-- The scheduled job already writes its heartbeat only after cleanup. Couple
+-- the new purges to that same write, including on older scheduled Workers.
+CREATE TRIGGER IF NOT EXISTS guest_retention_insert AFTER INSERT ON retention_health
+BEGIN
+  DELETE FROM guest_review_challenges WHERE expires_at<=NEW.last_success;
+  DELETE FROM guest_session_events WHERE at<=NEW.last_success-604800;
+  DELETE FROM guest_review_log WHERE at<=NEW.last_success-7776000;
+END;
+CREATE TRIGGER IF NOT EXISTS guest_retention_update AFTER UPDATE OF last_success ON retention_health
+BEGIN
+  DELETE FROM guest_review_challenges WHERE expires_at<=NEW.last_success;
+  DELETE FROM guest_session_events WHERE at<=NEW.last_success-604800;
+  DELETE FROM guest_review_log WHERE at<=NEW.last_success-7776000;
 END;

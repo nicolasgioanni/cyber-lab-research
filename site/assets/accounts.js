@@ -50,7 +50,8 @@
     if (event.persisted) location.reload();
     else if (agreement) agreement.checked = false;
   });
-  window.addEventListener('pagehide', () => {
+  function suspendAccount() {
+    if (phase === 'leaving') return;
     phase = 'leaving';
     clearTimeout(retryTimer);
     document.body.hidden = true;
@@ -61,7 +62,9 @@
       form.reset();
       byId('request-id').value = '';
     }
-  });
+  }
+  window.addEventListener('pagehide', suspendAccount);
+  window.addEventListener('lab-account-suspended', suspendAccount);
 
   function clearWidget() {
     generation++;
@@ -259,7 +262,7 @@
     }
     if (result.status === 403 && !register) {
       const details = await result.json().catch(() => ({}));
-      if (details.code === 'renewal_requested') throw Error('Your previous session ended. A new request is waiting for owner approval.');
+      if (details.code === 'renewal_requested') throw Error('Your previous approval has ended. A new request is waiting for owner approval.');
     }
     let message = 'The account service could not complete this request. Try again.';
     if (result.status === 429 || result.status === 503) {
@@ -273,7 +276,7 @@
     }
     if (result.status === 401 || result.status === 403) {
       message = register ? 'The server could not verify this request. Start a fresh check.' :
-        'Sign-in was not approved. Check that you used the passkey for an approved account.';
+        'Sign-in was not approved. Check your passkey and access window. If you already have a guest session, use that browser or sign out there first.';
     }
     if (result.status === 409) {
       const details = await result.json().catch(() => ({}));

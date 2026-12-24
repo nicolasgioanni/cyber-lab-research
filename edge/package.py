@@ -111,11 +111,12 @@ def package(output, *, owner=False):
 
     schema = []
     for filename in ("account-schema.sql", "schema.sql", "monitor-schema.sql"):
+        schema.append([])
         statement = ""
         for line in (ROOT / "edge" / filename).read_text().splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
-                schema.append(statement.strip())
+                schema[-1].append(statement.strip())
                 statement = ""
         if statement.strip():
             raise ValueError(f"Incomplete SQL in {filename}")

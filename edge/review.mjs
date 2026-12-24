@@ -7,7 +7,7 @@ const OWNER_SESSION = `SELECT ${FRESH_OWNER_SIGN_IN} AS fresh FROM account_owner
   JOIN active_browser_sessions s ON s.account_id=r.id
   WHERE o.singleton=1 AND o.account_id=? AND s.digest=?`;
 const DECISIONS = new Map([['approve',['pending','active']], ['deny',['pending','denied']],
-  ['revoke',['active','revoked']]]);
+  ['revoke',['active','revoked']], ['end',['active','active']], ['replace',['active','active']]]);
 function reviewJson(data, status = 200) {
   return response(JSON.stringify(data),status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
 }
@@ -42,6 +42,7 @@ async function securitySummary(db,ownerArgs) {
     )) AS repeatedSignInSources,
     (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_confirmation_failed') AS failedOwnerConfirmations,
     ((SELECT count(*) FROM account_decisions WHERE at>unixepoch()-86400) +
+     (SELECT count(*) FROM guest_review_log WHERE at>unixepoch()-86400 AND decision IN ('replace','end')) +
      (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_role_changed')) AS permissionChanges,
     (SELECT count(*) FROM access_events WHERE at>unixepoch()-86400 AND event='owner_queue_read') AS queueReads,
     (SELECT count(*) FROM security_samples WHERE at>unixepoch()-86400 AND event IN
@@ -109,14 +110,22 @@ async function privateRoute(request,env,path) {
   if (path === SESSION_ACTIVITY) return registerActivity(request,db,principal,verifiedBody);
   const ownerArgs = [principal.id,principal.sessionDigest];
   const session = await db.prepare(`SELECT s.remaining,${FRESH_OWNER_SIGN_IN} AS fresh,
-    EXISTS(SELECT 1 FROM account_owner o WHERE o.singleton=1 AND o.account_id=s.account_id) AS owner
-    FROM active_browser_sessions s WHERE s.account_id=? AND s.digest=?`).bind(...ownerArgs).first();
+    EXISTS(SELECT 1 FROM account_owner o WHERE o.singleton=1 AND o.account_id=s.account_id) AS owner,
+    g.max_uses-g.used AS signInsLeft,g.expires_at AS grantEnd
+    FROM active_browser_sessions s LEFT JOIN guest_grants g ON g.account_id=s.account_id
+    WHERE s.account_id=? AND s.digest=?`).bind(...ownerArgs).first();
   if (!session) return sessionEnded();
   const viewHeaders = {'Vary':'Cookie, X-Lab-Nonce, X-Lab-Signature','X-Lab-View':'verified',
     'X-Lab-Idle-Remaining':String(session.remaining)};
   if (path === '/dashboard') {
     const review = session.owner ? '<a class="lab-title-link" href="/review">Review access requests</a>' : '';
-    return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review),request.method,viewHeaders);
+    const left = session.signInsLeft;
+    const summary = session.owner ? '' : left === 0 ? 'This is your last approved session.' :
+      `${left} more sign-in${left===1?'':'s'} available until ${new Date(session.grantEnd*1000).toISOString().slice(0,16).replace('T',' ')} UTC.`;
+    const allowance = !summary ? '' : `<p class="page-description">${summary} Home keeps this session open.
+      Signing out or leaving the dashboard idle for five minutes ends it.</p>`;
+    return documentResponse(DOCUMENTS[path].replace('<!--OWNER_REVIEW_LINK-->',review)
+      .replace('<!--GUEST_ALLOWANCE-->',allowance),request.method,viewHeaders);
   }
   if (!session.owner) {
     if (request.method !== 'HEAD') await sampleSecurity(env,'private_access_denied',path);
@@ -141,22 +150,10 @@ async function privateRoute(request,env,path) {
     return securitySummary(db,ownerArgs);
   }
   if (path === REVIEW_LIST) {
-    const params = new URL(request.url).searchParams;
-    const status = params.get('status') || 'pending', after = params.get('after') || '';
-    if (!['pending','active'].includes(status) || (after && !REQUEST_ID.test(after)))
-      return reviewJson({error:'Invalid review filter.'},400);
-    if (request.method === 'HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
-    // A live owner and empty queue yields a single null row. If authorization
-    // expires between the checks, there are zero rows and no queue response.
-    const page = await db.prepare(`SELECT a.id,a.label,a.status,a.created_at FROM (${OWNER_SESSION}) owner
-      LEFT JOIN (SELECT id,label,status,created_at FROM account_requests
-        WHERE status=? AND (status='active' OR expires_at>unixepoch()) AND id>? AND id<>?
-        ORDER BY id LIMIT 51) a ON 1=1 ORDER BY a.id`)
-      .bind(...ownerArgs,status,after,principal.id).all();
-    if (!page.results.length) return sessionEnded();
-    const items = page.results[0].id ? page.results.slice(0,50) : [];
-    await recordAccountEvent(db,request,'owner_queue_read',path,Math.floor(Date.now()/1000));
-    return reviewJson({items,after:page.results.length>50 ? items.at(-1).id : null});
+    const result = await guestList(request,db,ownerArgs);
+    if (request.method==='GET' && result.ok)
+      await recordAccountEvent(db,request,'owner_queue_read',path,Math.floor(Date.now()/1000));
+    return result;
   }
   const result = await ownerDecision(request,db,path,principal,session,ownerArgs,verifiedBody);
   if (path === REVIEW_DECISION && result.status >= 400 && result.status < 500) {
@@ -165,62 +162,174 @@ async function privateRoute(request,env,path) {
   return result;
 }
 
+// The browser receives a fingerprint, never a session digest or credential.
+// Compare the full snapshot again inside the approval transaction. An old
+// confirmation must not end a different session or replace a newer grant.
+const GUEST_STATE = `SELECT r.id,r.label,r.status,r.created_at,r.expires_at AS request_end,
+    g.mode,g.starts_at,g.activate_by,g.duration_seconds,g.expires_at,g.max_uses,g.used,
+    s.authenticated_at,s.valid_until,
+    json_array(r.id,r.status,r.created_at,r.expires_at,g.grant_id,g.used,s.digest,
+      (SELECT id FROM guest_review_log WHERE target=r.id ORDER BY at DESC,rowid DESC LIMIT 1)) AS snapshot
+  FROM account_requests r
+  LEFT JOIN guest_grants g ON g.account_id=r.id
+  LEFT JOIN (SELECT live.* FROM active_browser_sessions live
+    JOIN account_session_revision rev ON rev.session_digest=live.digest
+    WHERE rev.policy_revision=?) s ON s.account_id=r.id
+  WHERE NOT EXISTS (SELECT 1 FROM account_owner WHERE account_id=r.id)`;
+
+async function guestItem(row) {
+  const {id,label,status,created_at} = row;
+  const grant = row.mode ? {mode:row.mode,startAt:row.mode==='scheduled' ? row.starts_at : null,
+    activateBy:row.activate_by,duration:row.duration_seconds,expiresAt:row.expires_at,
+    activatedAt:row.starts_at,limit:row.max_uses,remaining:row.max_uses-row.used} : null;
+  const session = row.authenticated_at ? {startedAt:row.authenticated_at,validUntil:row.valid_until} : null;
+  return {id,label,status,created_at,grant,session,version:await digest(text.encode(row.snapshot))};
+}
+
+async function guestHistory(db,args,id) {
+  // Include old receipts without inferring account identities from connection logs.
+  const result = await db.prepare(`SELECT unixepoch() as asOf,
+    (SELECT installed_at FROM guest_access_v3 WHERE singleton=1) AS trackedSince,h.* FROM (${OWNER_SESSION}) owner
+    LEFT JOIN (
+      SELECT at,decision AS event,terms FROM guest_review_log WHERE target=? AND at>unixepoch()-7776000
+      UNION ALL SELECT at,decision,NULL FROM account_review_log WHERE target=? AND at>unixepoch()-7776000
+      UNION ALL SELECT at,event,NULL FROM guest_session_events WHERE account_id=? AND at>unixepoch()-604800
+      UNION ALL SELECT valid_until,event,NULL FROM guest_session_deadlines
+        WHERE account_id=? AND valid_until<=unixepoch() AND valid_until>unixepoch()-604800
+    ) h ON 1=1
+    WHERE NOT EXISTS(SELECT 1 FROM account_owner WHERE account_id=?)
+    ORDER BY at DESC LIMIT 101`).bind(...args,id,id,id,id,id).all();
+  if (!result.results.length) return sessionEnded();
+  const events=result.results.filter(row=>row.event).slice(0,100).map(({at,event,terms})=>{
+    const grant=terms && JSON.parse(terms);
+    const detail=grant ? [grant.mode,grant.limit+' sign-in'+(grant.limit===1?'':'s'),
+      grant.startAt ? 'starts '+new Date(grant.startAt*1000).toISOString() : '',
+      grant.activateBy ? 'activate by '+new Date(grant.activateBy*1000).toISOString() : '',
+      grant.duration ? grant.duration/60+' min' : 'expires '+new Date(grant.expiresAt*1000).toISOString()
+    ].filter(Boolean).join(' · ') : '';
+    return {at,event,calculated:event.endsWith('_expiry'),detail};
+  });
+  const {asOf,trackedSince}=result.results[0];
+  return reviewJson({asOf,trackedSince,events,more:result.results.length>100});
+}
+
+async function guestList(request,db,ownerArgs) {
+  const params=new URL(request.url).searchParams;
+  const history=params.get('history');
+  const status=params.get('status') ?? 'pending', after=params.get('after') ?? '';
+  if (history!==null ? params.size!==1 || !REQUEST_ID.test(history) :
+      [...params.keys()].some(k=>!['status','after'].includes(k) || params.getAll(k).length!==1) ||
+      !['pending','active','denied','revoked'].includes(status) || (after && !REQUEST_ID.test(after)))
+    return reviewJson({error:'Invalid review filter.'},400);
+  if (request.method==='HEAD') return response(null,200,{'Vary':'Cookie'});
+  if (history) return guestHistory(db,ownerArgs,history);
+  // A valid owner and empty queue yields one null row. Expiry returns no rows.
+  const {results}=await db.prepare(`SELECT a.*,unixepoch() AS asOf
+    FROM (${OWNER_SESSION}) owner LEFT JOIN (
+      SELECT * FROM (${GUEST_STATE}) WHERE status=? AND (status<>'pending' OR request_end>unixepoch())
+        AND id>? ORDER BY id LIMIT 51
+    ) a ON 1=1 ORDER BY a.id`).bind(...ownerArgs,POLICY_REVISION,status,after).all();
+  if (!results.length) return sessionEnded();
+  const items=results[0].id ? await Promise.all(results.slice(0,50).map(guestItem)) : [];
+  return reviewJson({asOf:results[0].asOf,items,after:results.length>50 ? items.at(-1).id : null});
+}
+
+// Normalize times once for comparison with the terms saved at challenge issuance.
+// A late first sign-in may shorten the requested duration, never the hard stop.
+function reviewTerms(input) {
+  const g=input.grant;
+  if (!['approve','replace'].includes(input.action)) return g===undefined ? 'null' : null;
+  if (!g || !['immediate','scheduled','first'].includes(g.mode) ||
+      Object.keys(g).some(k=>!['mode','startAt','activateBy','duration','expiresAt','limit'].includes(k))) return null;
+  const {mode,startAt,activateBy,duration,expiresAt,limit}=g;
+  if (!Number.isSafeInteger(limit) || limit<1 || limit>20) return null;
+  const stamp=n=>Number.isSafeInteger(n) && n>0 && n<1e11;
+  if (mode==='scheduled' ? !stamp(startAt) : startAt!==null) return null;
+  if (mode==='first' ? !stamp(activateBy) : activateBy!==null) return null;
+  if (duration===null ? !stamp(expiresAt) : expiresAt!==null || !Number.isSafeInteger(duration) ||
+      duration<60 || duration>WEEK) return null;
+  if (expiresAt && expiresAt<=(startAt ?? activateBy ?? 0)) return null;
+  return JSON.stringify({mode,startAt,activateBy,duration,expiresAt,limit});
+}
+
 async function ownerDecision(request,db,path,principal,owner,ownerArgs,verifiedBody) {
-  const reauthenticate = () => reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
+  const reauthenticate=()=>reviewJson({error:'Sign in again before changing access.',reauthenticate:true},401);
+  const stale=()=>reviewJson({error:'The request, session or deadline changed. Refresh and review it again.'},409);
   if (!owner.fresh) return reauthenticate();
-  const issuing = path === REVIEW_OPTIONS;
-  const input = reviewInput(request,verifiedBody, issuing ? 512 : 32768);
-  if (!input || input.id === principal.id) return reviewJson({error:'Invalid access decision.'},400);
-  const [previous,next] = DECISIONS.get(input.action);
-  const account = await db.prepare("SELECT credential_id,user_handle,public_key,counter FROM account_requests WHERE id=? AND status='active'")
+  const issuing=path===REVIEW_OPTIONS;
+  const input=reviewInput(request,verifiedBody,issuing ? 1024 : 32768);
+  if (!input || input.id===principal.id || typeof input.version!=='string' || !/^[a-f0-9]{64}$/.test(input.version))
+    return reviewJson({error:'Refresh the guest list before changing access.'},400);
+  const {id,action,version,challenge,credential}=input;
+  if (!issuing && (typeof challenge!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !credential))
+    return reviewJson({error:'Confirm this decision with your passkey.'},400);
+  const [previous,next]=DECISIONS.get(action);
+  const terms=reviewTerms(input);
+  if (!terms) return reviewJson({error:'Choose valid start, expiry and sign-in limits.'},400);
+  const g=JSON.parse(terms);
+  const eligible=`SELECT snapshot FROM (${GUEST_STATE}) WHERE id=? AND status=?
+    AND (status<>'pending' OR request_end>unixepoch()) AND (?<>'end' OR valid_until>unixepoch())
+    AND (? IS NULL OR ? > unixepoch()) AND (? IS NULL OR ? <= unixepoch()+604800)
+    AND (? IS NULL OR ? < unixepoch()+604800)`;
+  const earliest=g?.startAt ?? g?.activateBy ?? g?.expiresAt ?? null;
+  const latest=g?.expiresAt ?? null, delayed=g?.startAt ?? g?.activateBy ?? null;
+  const filter=[POLICY_REVISION,id,previous,action,earliest,earliest,latest,latest,delayed,delayed];
+  const state=await db.prepare(eligible).bind(...filter).first();
+  if (!state || await digest(text.encode(state.snapshot))!==version) return stale();
+  const account=await db.prepare("SELECT credential_id,user_handle,public_key,counter FROM account_requests WHERE id=? AND status='active'")
     .bind(principal.id).first();
   if (!account) return reauthenticate();
-  const args = [principal.sessionDigest,principal.id,input.id,input.action];
+  const args=[principal.sessionDigest,principal.id,id,action,state.snapshot,terms];
   if (issuing) {
-    const options = await LabAccounts.ownerDecisionOptions(account.credential_id);
-    const inserted = await db.batch([
-      db.prepare('DELETE FROM account_review_challenges WHERE expires_at<=unixepoch()'),
-      db.prepare(`INSERT INTO account_review_challenges(challenge,session_digest,actor,target,decision,expires_at)
-        SELECT ?,?,?,?,?,unixepoch()+120 WHERE EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN})
-        AND EXISTS (SELECT 1 FROM account_requests WHERE id=? AND status=? AND (status='active' OR expires_at>unixepoch()))
-        AND (SELECT COUNT(*) FROM account_review_challenges WHERE session_digest=?)<24`)
-        .bind(options.challenge,...args,...ownerArgs,input.id,previous,principal.sessionDigest)
+    const options=await LabAccounts.ownerDecisionOptions(account.credential_id);
+    const inserted=await db.batch([
+      db.prepare('DELETE FROM guest_review_challenges WHERE expires_at<=unixepoch()'),
+      db.prepare(`INSERT INTO guest_review_challenges(challenge,session_digest,actor,target,decision,snapshot,terms,expires_at)
+        SELECT ?,?,?,?,?,?,?,unixepoch()+120 WHERE EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN})
+        AND (${eligible})=? AND (SELECT count(*) FROM guest_review_challenges WHERE session_digest=?)<24
+        RETURNING challenge`).bind(options.challenge,...args,...ownerArgs,...filter,state.snapshot,principal.sessionDigest)
     ]);
-    if (inserted[1].meta.changes === 1) return reviewJson(options);
-    if (!(await db.prepare(OWNER_SESSION).bind(...ownerArgs).first())?.fresh) return reauthenticate();
-    return reviewJson({error:'Refresh the queue or wait for unfinished confirmations to expire.'},409);
+    if (inserted[1].results[0]?.challenge===options.challenge) return reviewJson(options);
+    return (await db.prepare(OWNER_SESSION).bind(...ownerArgs).first())?.fresh ? stale() : reauthenticate();
   }
-
-  if (typeof input.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.challenge) || !input.credential)
-    return reviewJson({error:'Confirm this decision with your passkey.'},400);
-  const proofArgs = [input.challenge,...args];
-  const proofSelect = 'SELECT 1 FROM account_review_challenges WHERE challenge=? AND session_digest=? AND actor=? AND target=? AND decision=? AND expires_at>unixepoch()';
-  const stale = () => reviewJson({error:'This confirmation expired or the request changed. Review the request again.'},409);
-  if (!await db.prepare(proofSelect).bind(...proofArgs).first()) return stale();
-  const newCounter = await LabAccounts.ownerDecisionCounter(account,input.credential,input.challenge,ORIGIN);
-  if (newCounter === null) return reviewJson({error:'The passkey did not verify this decision.'},400);
-  const receipt = crypto.randomUUID();
-  // A unique audit receipt authorizes the related updates in this single D1 transaction.
-  // Recheck session, target, owner key, signature counter and unused proof at write time.
-  const change = await db.batch([
-    db.prepare(`INSERT INTO account_review_log(id,at,actor,target,decision)
-      SELECT ?,unixepoch(),?,id,? FROM account_requests WHERE id=? AND status=? AND (status='active' OR expires_at>unixepoch())
-      AND EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN} AND r.credential_id=? AND r.public_key=? AND r.counter=?)
-      AND EXISTS (${proofSelect})`)
-      .bind(receipt,principal.id,input.action,input.id,previous,...ownerArgs,
-        account.credential_id,account.public_key,account.counter,...proofArgs),
-    db.prepare(`UPDATE account_requests SET status=? WHERE id=? AND status=?
-      AND EXISTS (SELECT 1 FROM account_review_log WHERE id=?)`).bind(next,input.id,previous,receipt),
-    db.prepare('UPDATE account_requests SET counter=? WHERE id=? AND EXISTS (SELECT 1 FROM account_review_log WHERE id=?)')
-      .bind(newCounter,principal.id,receipt),
-    db.prepare('DELETE FROM account_review_challenges WHERE challenge=? AND session_digest=? AND actor=? AND target=? AND decision=?')
-      .bind(...proofArgs),
-    db.prepare('DELETE FROM account_review_log WHERE at<=unixepoch()-90*86400')
-  ]);
-  if (change[1].meta.changes === 1) return reviewJson({status:next});
-  const current = await db.prepare(OWNER_SESSION).bind(...ownerArgs).first();
-  if (!current?.fresh) return reauthenticate();
-  return reviewJson({error:'Access changed or the request expired. Reload the queue.'},409);
+  const proofArgs=[challenge,...args];
+  const proof=`SELECT 1 FROM guest_review_challenges WHERE challenge=? AND session_digest=? AND actor=?
+    AND target=? AND decision=? AND snapshot=? AND terms=? AND expires_at>unixepoch()`;
+  if (!await db.prepare(proof).bind(...proofArgs).first()) return stale();
+  const counter=await LabAccounts.ownerDecisionCounter(account,credential,challenge,ORIGIN);
+  if (counter===null) return reviewJson({error:'The passkey did not verify this decision.'},400);
+  // Every mutation is conditional on a new receipt in this same D1 transaction.
+  // RETURNING identifies that exact write even when triggers update other rows.
+  const receipt=crypto.randomUUID();
+  const saved='EXISTS (SELECT 1 FROM guest_review_log WHERE id=?)';
+  const statements=[db.prepare(`INSERT INTO guest_review_log(id,at,actor,target,decision,terms)
+    SELECT ?,unixepoch(),?,?,?,? WHERE EXISTS (${OWNER_SESSION} AND ${FRESH_OWNER_SIGN_IN}
+      AND r.credential_id=? AND r.public_key=? AND r.counter=?)
+      AND EXISTS (${proof}) AND (${eligible})=? RETURNING id`)
+    .bind(receipt,principal.id,id,action,terms,...ownerArgs,account.credential_id,account.public_key,account.counter,
+      ...proofArgs,...filter,state.snapshot)];
+  if (previous!==next) {
+    statements.push(db.prepare(`UPDATE account_requests SET status=? WHERE id=? AND status=? AND ${saved}`)
+      .bind(next,id,previous,receipt));
+  } else {
+    statements.push(db.prepare(`DELETE FROM account_sessions WHERE account_id=? AND ${saved}`).bind(id,receipt));
+  }
+  if (g) {
+    if (action==='replace')
+      statements.push(db.prepare(`DELETE FROM guest_grants WHERE account_id=? AND ${saved}`).bind(id,receipt));
+    statements.push(db.prepare(`INSERT INTO guest_grants(account_id,grant_id,approved_at,mode,starts_at,activate_by,
+        duration_seconds,expires_at,max_uses)
+      SELECT target,id,at,?,CASE WHEN ?='first' THEN NULL ELSE coalesce(?,at) END,?,?,
+        min(at+604800,coalesce(?,coalesce(?,at)+?)),? FROM guest_review_log WHERE id=?`)
+      .bind(g.mode,g.mode,g.startAt,g.activateBy,g.duration ?? WEEK,g.expiresAt,delayed,
+        g.duration ?? WEEK,g.limit,receipt));
+  }
+  statements.push(
+    db.prepare(`UPDATE account_requests SET counter=? WHERE id=? AND ${saved}`).bind(counter,principal.id,receipt),
+    db.prepare('DELETE FROM guest_review_challenges WHERE challenge=? AND session_digest=?').bind(challenge,principal.sessionDigest));
+  const change=await db.batch(statements);
+  if (change[0].results[0]?.id===receipt) return reviewJson({status:next});
+  return (await db.prepare(OWNER_SESSION).bind(...ownerArgs).first())?.fresh ? stale() : reauthenticate();
 }
 
 // Only the owner sees this readiness report. Certification requires a fresh

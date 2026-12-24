@@ -37,17 +37,21 @@
   let timer;
   let sessionDeadline = 0;
   let disposeNavigation;
+  let disposeSession;
 
   // Redirects can inherit the original URL fragment. The verification page has no deep links.
   if (location.search || location.hash) history.replaceState(history.state, '', destination + (review ? '#review' : ''));
 
   function discard() {
     phase = 'leaving';
+    if (account) window.dispatchEvent(new Event('lab-account-suspended'));
     clearTimeout(timer);
     pageKey = null;
     challenge = null;
     disposeNavigation?.();
     disposeNavigation = null;
+    disposeSession?.();
+    disposeSession = null;
     document.body.replaceChildren();
   }
 
@@ -318,6 +322,94 @@
     return true;
   }
 
+  // Install controls only after a signed entry response. The resume hint and
+  // cross-tab messages alone carry no authority. Public links stay usable.
+  function signedInControls() {
+    for (const group of document.querySelectorAll('.main-navigation, .mobile-navigation__routes, [data-portal-home] .portal-actions')) {
+      const login = group.querySelector('a[href="/login"]');
+      const request = group.querySelector('a[href="/signup"]');
+      if (!login || !request) continue;
+      login.href = '/dashboard';
+      (login.querySelector('span') || login).textContent = 'Dashboard';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = request.className;
+      button.dataset.signOut = '';
+      button.textContent = 'Sign out';
+      request.replaceWith(button);
+    }
+    window.labBrowserSession.bindSignOut(discard);
+  }
+
+  function watchSession(kind) {
+    const signed = kind === 'session';
+    const listeners = new AbortController();
+    const {signal} = listeners;
+    let channel, checking, poll;
+    const feedback = byId('home-session-status');
+
+    async function checkSession() {
+      if (phase !== 'admitted' || document.hidden || checking) return;
+      clearTimeout(poll);
+      checking = true;
+      const started = Date.now();
+      try {
+        // HEAD verifies the browser without rendering private content or reporting activity.
+        const result = await window.labBrowserSession.fetch('/dashboard', {
+          method:'HEAD', signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])
+        });
+        if (signal.aborted) return;
+        if (result.headers.has('cf-mitigated')) throw Error();
+        if (result.status === 401 || result.status === 403) {
+          if (signed) restart();
+          return;
+        }
+        const seconds = Number(result.headers.get('X-Lab-Idle-Remaining'));
+        if (result.status !== 200 || result.headers.get('X-Lab-View') !== 'verified' ||
+            !Number.isInteger(seconds) || seconds < 1 || seconds > 300) throw Error();
+        if (!signed) { restart(); return; }
+        if (feedback) feedback.textContent = '';
+        if (!account) {
+          sessionDeadline = started + seconds * 1000;
+          clearTimeout(timer);
+          timer = setTimeout(restart,Math.max(0, sessionDeadline - Date.now()));
+        }
+      } catch {
+        if (signed && feedback && !signal.aborted) {
+          feedback.textContent = 'Session check unavailable. Check your connection before leaving this device.';
+        }
+      } finally {
+        checking = false;
+        if (!signal.aborted && signed && !account) poll = setTimeout(checkSession,20000);
+      }
+    }
+    if (signed) {
+      window.addEventListener('lab-session-changed', restart, {signal});
+      if (!account) {
+        poll = setTimeout(checkSession,20000);
+        document.addEventListener('lab:navigate', checkSession, {signal});
+      }
+    }
+    // A visitor may have signed in in another tab while Home was hidden.
+    if (!account || signed) {
+      window.addEventListener('focus',checkSession,{signal});
+      document.addEventListener('visibilitychange',checkSession,{signal});
+    }
+    try {
+      channel = new BroadcastChannel('lab-account-session');
+      channel.addEventListener('message', event => {
+        if (signal.aborted) return;
+        if (signed && event.data === 'sign-out-unconfirmed') window.labBrowserSession.warnSignOut(discard);
+        if ((event.data === 'signed-in' && !account) || (event.data === 'signed-out' && signed)) checkSession();
+      });
+    } catch { /* Focus and visibility checks also work without messaging. */ }
+    return () => {
+      listeners.abort();
+      clearTimeout(poll);
+      channel?.close();
+    };
+  }
+
   async function showPage(result,kind) {
       const html = await result.text();
       if (phase === 'leaving') return;
@@ -339,11 +431,13 @@
       const description = page.querySelector('meta[name="description"]');
       if (description) document.querySelector('meta[name="description"]').content = description.content;
       document.body.replaceWith(document.adoptNode(page.body));
+      if (kind === 'session') signedInControls();
       if (account) {
         document.body.dataset.entry = kind;
         document.body.dataset.deadline = String(sessionDeadline);
         document.dispatchEvent(new Event('lab:account-ready'));
       } else disposeNavigation = attachNavigation(main, home, page.title, description?.content);
+      if (!owner) disposeSession = watchSession(kind);
       document.dispatchEvent(new Event('lab:admitted'));
       if (!account) timer = setTimeout(restart, Math.max(0, sessionDeadline - Date.now()));
   }
@@ -365,8 +459,11 @@
   window.addEventListener('focus', sessionActive);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) sessionActive(); });
   async function openGate() {
-    if (resume === 'visit' || resume === 'session') {
-      try { if (await resumePage(resume)) return; }
+    // A second tab may finish its visitor check after another has signed in.
+    // Prefer the signed session, then independently prove any remaining visit.
+    for (const kind of resume === 'both' ? ['session','visit'] : [resume]) {
+      if (phase !== 'checking' || (kind !== 'visit' && kind !== 'session')) break;
+      try { if (await resumePage(kind)) return; }
       catch { /* A missing browser key never grants access. Start a new check. */ }
     }
     if (phase === 'checking') start();

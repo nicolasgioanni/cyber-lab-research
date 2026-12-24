@@ -10,6 +10,13 @@
 
 button, summary { cursor: pointer; }
 button:disabled { cursor: wait; }
+.blob-header button[data-sign-out] { background: transparent; border: 0; white-space: nowrap; }
+.blob-header button[data-sign-out]:is(:hover, :focus-visible) { color: var(--color-accent-strong); }
+@media (max-width: 470px) {
+  .mobile-navigation__routes:has([data-sign-out]) .mobile-navigation__link {
+    padding-inline: clamp(.25rem, 1.8vw, .65rem);
+  }
+}
 .lab-skip-link {
   position: fixed;
   z-index: 80;
@@ -141,6 +148,7 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 .account-form .portal-actions { margin: 0; }
 .account-feedback { margin: 0; color: var(--color-muted); line-height: 1.55; }
 .account-feedback:empty { display: none; }
+#home-session-status:not(:empty) { margin-top: var(--space-4); }
 .account-links { margin-top: var(--space-6); border-top: 1px solid var(--color-glass-border); padding-top: var(--space-3); }
 .account-receipt { gap: var(--space-3); }
 .account-receipt > label { margin-top: var(--space-3); }
@@ -479,4 +487,129 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
   .monitor-tabs button { padding: 0; }
   .monitor-banner { gap: .5rem; }
   .monitor-banner .monitor-jump { gap: .35rem; }
+}
+
+/* Guest review uses the same glass controls and focus colors as the dashboard. */
+.guest-review .page-description { max-width: 68ch; line-height: var(--line-height-normal); }
+.guest-review :is(button,input,select,summary):focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 3px;
+}
+.guest-toolbar, #review-filters, .guest-heading, .guest-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  align-items: center;
+}
+.guest-toolbar, .guest-heading { justify-content: space-between; }
+.guest-toolbar { margin-top: var(--space-6); }
+.guest-heading h2 { margin: 0; min-width: 0; }
+.guest-heading span {
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-small);
+  color: var(--color-muted);
+}
+.guest-heading .guest-live {
+  background: var(--color-success-surface);
+  border-color: var(--color-success-border);
+  color: var(--color-success);
+}
+.guest-review article { min-width: 0; }
+.guest-review code { display: block; margin-top: var(--space-2); color: var(--color-muted); }
+.guest-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,13rem),1fr));
+  gap: var(--space-3) var(--space-5);
+  margin-block: var(--space-5);
+}
+.guest-facts dt { color: var(--color-muted); font-size: var(--font-size-small); }
+.guest-facts dd { margin: .15rem 0 0; font-weight: var(--font-weight-bold); font-variant-numeric: tabular-nums; }
+.guest-history { margin-top: var(--space-3); }
+.guest-history summary {
+  width: fit-content;
+  padding-block: .65rem;
+  color: var(--color-accent-strong);
+  font-weight: var(--font-weight-bold);
+}
+.guest-history ol { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.guest-history li {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr));
+  gap: var(--space-1) var(--space-4);
+  padding: .8rem 0;
+  border-top: 1px solid var(--color-line);
+  overflow-wrap: anywhere;
+}
+.guest-history time { color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.guest-note { color: var(--color-muted); margin: 0; line-height: 1.5; }
+.guest-review button:is(.guest-primary,#review-apply,#review-prepare) {
+  background: var(--color-primary-button-surface);
+  color: var(--color-primary-button-text);
+  font-weight: var(--font-weight-bold);
+}
+.guest-review button.guest-danger, .guest-review .guest-warning { color: var(--color-danger); }
+.guest-review button:disabled { opacity: .65; cursor: not-allowed; }
+.guest-review button:enabled:hover { border-color: currentColor; box-shadow: var(--shadow-soft); }
+.guest-review #review-confirm {
+  width: min(36rem, calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 1.5rem);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: clamp(.95rem,4vw,1.5rem);
+}
+.guest-review #review-confirm-details { white-space: pre-line; color: var(--color-muted); }
+#guest-settings {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4) 0 0;
+  margin: 0;
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--color-line);
+}
+#guest-settings label { display: grid; gap: var(--space-1); font-weight: var(--font-weight-bold); min-width: 0; }
+#guest-settings :is(input,select) {
+  background: var(--color-control-surface-soft);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-card);
+  color: var(--color-ink-strong);
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: .5rem .75rem;
+  font-size: 1rem;
+  font-weight: var(--font-weight-regular);
+}
+.guest-duration { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
+#guest-preview {
+  background: var(--color-card-surface);
+  border-radius: var(--radius-card);
+  padding: var(--space-3);
+  font-weight: var(--font-weight-semibold);
+  margin: var(--space-4) 0 0;
+}
+#review-prompt:empty { display: none; }
+.guest-review #review-confirm .portal-actions {
+  position: sticky;
+  bottom: -1px;
+  background: var(--color-surface);
+  padding-block: var(--space-3) var(--space-1);
+  margin-top: var(--space-2);
+  justify-content: flex-end;
+}
+html:has(#review-confirm[open]) { overflow: hidden; }
+@media (max-width: 580px) {
+  .guest-review.workspace-panel { padding: var(--space-4); }
+  #review-filters { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+  .guest-review .guest-toolbar button { padding-inline: var(--space-2); }
+  .guest-toolbar #review-refresh, .guest-actions button { flex: 1 1 auto; }
+  .guest-review #review-confirm .portal-actions button { flex: 1 1 100%; }
+}
+@media (max-height: 540px) {
+  .guest-review #review-confirm .portal-actions { position: static; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .guest-review #review-confirm[open], .guest-history[open] > div { animation: notice-open 190ms ease-out; }
 }
