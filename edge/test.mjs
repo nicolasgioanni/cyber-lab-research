@@ -1225,7 +1225,7 @@ test('private email guard requires the expected production host and device polic
   let calls=0, payload=valid;
   const e={LAB_DMARC_GUARD_ENV:'production',LAB_DMARC_GUARD:{fetch:async(url,options)=>{
     calls++; assert.equal(url,'https://guard.internal/v1/status'); assert.equal(options.method,'GET');
-    assert.equal(options.redirect,'error'); assert.equal(options.headers,undefined); assert.ok(options.signal);
+    assert.equal(options.redirect,'manual'); assert.equal(options.headers,undefined); assert.ok(options.signal);
     return Response.json(payload);
   }}};
   assert.equal(await emailSnapshot({},'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
@@ -1245,6 +1245,13 @@ test('private email guard requires the expected production host and device polic
   }
   payload={...valid,asOf:now-2699};
   assert.deepEqual(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),payload);
+  const requests=[];
+  e.LAB_DMARC_GUARD.fetch=async(url,options)=>{
+    requests.push([url,options.redirect]);
+    return Response.json(valid,{status:302,headers:{Location:'https://example.com/status'}});
+  };
+  assert.equal(await publicEmailSnapshot(e,'staged',now,'https://lab.nicolasmgioanni.dev'),null);
+  assert.deepEqual(requests,[['https://guard.internal/v1/status','manual']]);
   e.LAB_DMARC_GUARD.fetch=async()=>new Response('bad',{headers:{'content-type':'application/json'}});
   assert.equal(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
   e.LAB_DMARC_GUARD.fetch=async()=>new Response('x'.repeat(8193),{headers:{'content-type':'application/json'}});
