@@ -115,7 +115,9 @@ function approveGuest(db,id,{mode='immediate',starts=0,activate=null,duration=86
 test('verified registration is pending; only an approved passkey can open a session, revocation is immediate',async () => {
   const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
   assert.equal((await h.binding('')),null);
-  assert.equal((await signIn(h,auth,handle)).status,403);
+  const receipt=await signIn(h,auth,handle,0);
+  assert.equal(receipt.status,403);
+  assert.deepEqual(receipt.body,{code:'pending_review',requestId:id});
   approveGuest(h.db.engine,id);
   const wrongKey = authenticator(), start = await h.start('login');
   const bogus = wrongKey.login(start.body,handle);
@@ -138,6 +140,95 @@ test('verified registration is pending; only an approved passkey can open a sess
   assert.equal(await h.binding(member.cookie),null);
   assert.equal(h.db.engine.prepare('SELECT count(*) n FROM account_sessions').get().n,0);
   assert.throws(() => h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id));
+});
+
+test('a verified pending guest recovers only the existing receipt, without a session or an extended deadline',async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const db=h.db.engine;
+  const pending=()=>db.prepare('SELECT status,created_at,expires_at,policy_revision FROM account_requests WHERE id=?').get(id);
+  const before=pending();
+  const start=await h.start('login');
+  const credential=auth.login(start.body,handle,1);
+  const recover=()=>h.post('login/verify',{credential},start.cookie);
+  const withoutCookie=await h.post('login/verify',{credential});
+  assert.equal(withoutCookie.status,403);
+  assert.equal(withoutCookie.headers.has('X-Lab-Receipt'),false);
+  assert.equal(withoutCookie.body.requestId,undefined);
+  const result=await recover();
+  assert.equal(result.status,403);
+  assert.equal(result.headers.get('X-Lab-Receipt'),'pending');
+  assert.deepEqual(result.body,{code:'pending_review',requestId:id});
+  assert.equal(result.cookie,'');
+  assert.equal(result.headers.getSetCookie().length,1);
+  assert.match(result.headers.getSetCookie()[0],/^__Host-lab_pk_.*; Max-Age=0;/);
+  assert.equal((await recover()).body.requestId,undefined);
+  assert.deepEqual((await signIn(h,auth,handle,1)).body,{error:'Sign-in unavailable.'});
+  assert.equal(db.prepare('SELECT counter FROM account_requests WHERE id=?').get(id).counter,1);
+  assert.deepEqual(pending(),before);
+  for (const table of ['account_sessions','guest_grants','guest_session_events','account_decisions']) {
+    assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0);
+  }
+  approveGuest(db,id,{uses:3});
+  assert.equal((await signIn(h,auth,handle,2)).status,200);
+  assert.equal(db.prepare('SELECT used FROM guest_grants WHERE account_id=?').get(id).used,1);
+});
+
+test('a pending receipt requires the exact verified guest passkey on the public origin',async () => {
+  const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
+  const db=h.db.engine, other=authenticator();
+  const denied=result=>{
+    assert.equal(result.status,403);
+    assert.deepEqual(result.body,{error:'Sign-in unavailable.'});
+    assert.equal(result.cookie,'');
+  };
+  denied(await signIn(h,auth,'another-user'));
+  denied(await signIn(h,auth,handle,1,1));
+  const start=await h.start('login');
+  const bogus=other.login(start.body,handle);
+  bogus.id=bogus.rawId=auth.login(start.body,handle).id;
+  denied(await h.post('login/verify',{credential:bogus},start.cookie));
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint) VALUES('mac',?)").run('a'.repeat(64));
+  h.env.testOrigin=ownerOrigin;
+  h.env.testDevice=device();
+  h.env.LAB_OWNER_PREFLIGHT='enabled';
+  denied(await signIn(h,auth,handle));
+  h.env.testOrigin=origin;
+  db.prepare("UPDATE account_requests SET policy_revision='old' WHERE id=?").run(id);
+  denied(await signIn(h,auth,handle));
+  db.prepare("UPDATE account_requests SET policy_revision=?,status='denied' WHERE id=?").run(revision,id);
+  denied(await signIn(h,auth,handle));
+  assert.equal(db.prepare('SELECT counter FROM account_requests WHERE id=?').get(id).counter,0);
+});
+
+test('a guest state change during passkey verification prevents receipt disclosure',async () => {
+  for (const change of [
+    "UPDATE account_requests SET status='denied'",
+    "UPDATE account_requests SET status='active'",
+    'UPDATE account_requests SET expires_at=unixepoch()',
+    'UPDATE account_requests SET counter=9',
+    "UPDATE account_requests SET policy_revision='changed'",
+    'UPDATE account_challenges SET expires_at=unixepoch()',
+    'DELETE FROM account_login_keys',
+    'INSERT INTO account_owner(account_id,singleton) SELECT id,1 FROM account_requests'
+  ]) {
+    const h=harness(), auth=authenticator(), {handle}=await makeAccount(h,auth);
+    const start=await h.start('login');
+    // Interleave a concurrent decision or expiry after lookup, before the final write.
+    const prepare=h.db.prepare.bind(h.db);
+    let changed=false;
+    h.db.prepare=sql=>{
+      if (!changed && sql.startsWith('UPDATE account_requests SET counter=')) {
+        h.db.engine.exec(change);
+        changed=true;
+      }
+      return prepare(sql);
+    };
+    const result=await h.post('login/verify',{credential:auth.login(start.body,handle)},start.cookie);
+    assert.ok(changed,change);
+    assert.equal(result.status,403,change);
+    assert.deepEqual(result.body,{error:'Sign-in unavailable.'},change);
+    assert.equal(result.cookie,'');
+  }
 });
 
 test('login and signup advertise the stored passkey deadline and an independent server clock',async () => {

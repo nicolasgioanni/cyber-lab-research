@@ -18,7 +18,10 @@
   const review = destination === '/login' && location.hash === '#review';
   // A new owner sign-in always starts at the notice. Active sessions
   // resume through the signed dashboard and review views instead.
-  const resume = owner ? '' : document.body.dataset.resume;
+  // A signup retry may need a full new visit for the device prompt. This hint
+  // only forces verification, and is stripped before the form is mounted.
+  const refreshSignup = destination === '/signup' && location.search === '?refresh=1';
+  const resume = owner || refreshSignup ? '' : document.body.dataset.resume;
   let startedAt;
   // Use native disclosures for keyboard behavior. Closing siblings also covers
   // browsers that have not implemented mutually exclusive named details.

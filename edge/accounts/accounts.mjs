@@ -282,15 +282,32 @@ const FRESH_GUEST_ATTEMPT = `EXISTS(SELECT 1 FROM guest_login_attempts a
 async function login(request, db, row, credential, revision, portal) {
   if (!revision || row.policy_revision !== revision) reject(409, 'Review the current terms and try again.');
   const account = await db.prepare(
-    `SELECT id,credential_id,user_handle,public_key,counter,
+    `SELECT id,credential_id,user_handle,public_key,counter,status,
        (SELECT grant_id FROM guest_grants WHERE account_id=r.id) AS grant_id,
        EXISTS(SELECT 1 FROM account_owner WHERE account_id=r.id) AS owner
-     FROM account_requests r WHERE credential_id=? AND status='active'`
-  ).bind(credential.id).first();
+     FROM account_requests r WHERE credential_id=? AND (status='active' OR
+       (status='pending' AND policy_revision=? AND expires_at>unixepoch()))`
+  ).bind(credential.id,revision).first();
   if (!account || (portal && !account.owner) || credential.response.userHandle !== account.user_handle) reject(403, 'Sign-in unavailable.');
   const origin = new URL(request.url).origin;
   const newCounter = await assertionCounter(account, credential, row.challenge, origin);
   if (newCounter === null) reject(403, 'Sign-in unavailable.');
+  if (account.status === 'pending') {
+    // A lost receipt can be recovered with its passkey, never by label. Confirm
+    // the request is still pending at the counter write, without granting access.
+    if (portal || origin !== ORIGIN || account.owner) reject(403, 'Sign-in unavailable.');
+    const receipt = await db.prepare(`UPDATE account_requests SET counter=?
+      WHERE id=? AND status='pending' AND expires_at>unixepoch() AND policy_revision=?
+        AND counter=? AND credential_id=? AND user_handle=? AND public_key=?
+        AND NOT EXISTS(SELECT 1 FROM account_owner WHERE account_id=account_requests.id)
+        AND EXISTS(SELECT 1 FROM account_challenges c JOIN account_login_keys k ON k.challenge=c.challenge
+          WHERE c.challenge=? AND c.kind='login' AND c.consumed=1 AND c.expires_at>unixepoch()
+          AND c.policy_revision=? AND c.cookie_hash=?)
+      RETURNING id`).bind(newCounter,account.id,revision,account.counter,account.credential_id,
+        account.user_handle,account.public_key,row.challenge,revision,row.cookie_hash).first();
+    if (!receipt) reject(403, 'Sign-in unavailable.');
+    return {code:'pending_review',requestId:receipt.id};
+  }
   if (portal?.preflight) {
     await confirmPreflight(db,row,account,newCounter,portal.signals);
     return;
@@ -369,7 +386,7 @@ async function login(request, db, row, credential, revision, portal) {
     }
     reject(403, 'Sign-in unavailable.');
   }
-  return cookie(COOKIE, secret, SESSION_AGE);
+  return {sessionCookie:cookie(COOKIE, secret, SESSION_AGE)};
 }
 
 async function verify(request, env, data, kind, revision, portal) {
@@ -386,14 +403,20 @@ async function verify(request, env, data, kind, revision, portal) {
   if (!row) return reply(403,{error:'Start a new passkey check.'},cookies);
   try {
     if (kind === 'register') return reply(201, await register(db,row,data.credential,revision),cookies);
-    const sessionCookie = await login(request,db,row,data.credential,revision,portal);
+    const outcome = await login(request,db,row,data.credential,revision,portal);
+    if (outcome?.code === 'pending_review') {
+      const result = reply(403,outcome,cookies);
+      // Separate a verified receipt lookup from a failed sign-in in the security log.
+      result.headers.set('X-Lab-Receipt','pending');
+      return result;
+    }
     if (portal?.preflight) {
       const result = reply(200,{preflight:true},cookies);
       result.headers.set('X-Lab-Preflight','1');
       return result;
     }
-    if (!sessionCookie) return reply(403,{code:'renewal_requested',error:'A new session was requested. Wait for owner approval.'},cookies);
-    cookies.push(sessionCookie);
+    if (!outcome) return reply(403,{code:'renewal_requested',error:'A new session was requested. Wait for owner approval.'},cookies);
+    cookies.push(outcome.sessionCookie);
     return reply(200,{status:'active'},cookies);
   } catch (e) {
     if (!(e instanceof Rejection)) throw e;

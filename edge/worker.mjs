@@ -415,11 +415,13 @@ async function serve(request, env, fetcher) {
     } else if (!logout) {
       const outcomes = ACCOUNT_OUTCOMES[path];
       const event = result.ok && result.headers.get('X-Lab-Preflight') === '1' ? 'owner_device_checked' :
+        result.status === 403 && result.headers.get('X-Lab-Receipt') === 'pending' ? 'registration_receipt' :
         result.ok ? outcomes[0] :
         path === '/api/accounts/login/verify' && result.status !== 403 ? 'login_input_rejected' : outcomes[1];
       // This separate per-location budget bounds detailed records even across
       // many source addresses. The underlying authentication decision is final.
-      if (result.ok || await rateStatus(env.LAB_ADMISSION_LIMITER,'denial-log:'+event).catch(() => 503) === 204) {
+      if (result.ok || event === 'registration_receipt' ||
+          await rateStatus(env.LAB_ADMISSION_LIMITER,'denial-log:'+event).catch(() => 503) === 204) {
         await recordAccountEvent(db,request,event,path,now,env);
       } else {
         await sampleSecurity(env,'denial_log_limited',path);

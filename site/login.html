@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="description" content="Sign in with your approved passkey. The dashboard locks after five minutes of inactivity.">
+  <meta name="description" content="Use your passkey to sign in or recover a pending request ID. The dashboard locks after five minutes of inactivity.">
   <title>Sign in · Cyber Lab</title>
   <link rel="icon" href="/assets/lab-mark.png" type="image/png">
   <link rel="stylesheet" href="/assets/portfolio-tokens.css">
@@ -46,7 +46,7 @@
   <section class="glass-surface glass-surface--strong account-panel" aria-labelledby="account-heading">
     <div id="account-intro">
       <h1 class="page-title" id="account-heading">Sign in</h1>
-      <p class="page-description">Sign in with your approved passkey. The dashboard locks after five minutes of inactivity.</p>
+      <p class="page-description">Use your passkey to sign in or recover a pending request ID. The dashboard locks after five minutes of inactivity.</p>
       <p class="account-hint account-monitoring">Cloudflare checks your browser when this page opens. The lab logs access decisions and connection details for security. <a href="/access-notice" target="_blank" rel="noopener noreferrer">Read the Access Notice</a>.</p>
     </div>
     <form id="account-form" class="account-form" data-action="login" method="post" autocomplete="off">
@@ -59,6 +59,14 @@
       </div>
       <noscript><p>Enable JavaScript to complete the browser check and use a passkey.</p></noscript>
     </form>
+    <section id="request-receipt" class="account-receipt" aria-labelledby="receipt-title" hidden>
+  <h1 class="page-title" id="receipt-title" tabindex="-1">Pending owner review</h1>
+  <p>The lab received your request. Share this ID privately with the owner. Access still requires approval. To recover this ID while the request is pending, use the same passkey on the sign-in page. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
+  <label for="request-id">Request ID</label>
+  <textarea id="request-id" class="account-id" rows="2" autocomplete="off" readonly spellcheck="false"></textarea>
+  <button type="button" class="glass-button glass-button--secondary hover-base-1" id="copy-request">Copy request ID</button>
+  <p class="account-feedback" id="copy-feedback" role="status"></p>
+</section>
 
     <nav class="lab-source-links account-links" aria-label="Account help"><a href="/security#account-recovery">Lost your passkey?</a><a href="/signup">Request access</a><a href="/privacy">Privacy policy</a></nav>
   </section>

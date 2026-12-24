@@ -24,6 +24,7 @@ class Control extends EventTarget {
   }
   reportValidity() { if (!this.checkValidity()) this.focus(); return this.checkValidity(); }
   focus() { this.document.activeElement = this; }
+  closest() { return null; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); }
@@ -32,12 +33,13 @@ class Control extends EventTarget {
 export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2026,11,11)} = {}) {
   const document = new EventTarget(), window = new EventTarget(), elements = new Map();
   document.hidden = false;
+  document.hasFocus = () => !document.hidden;
   document.visibilityState = 'visible';
   document.documentElement = {dataset:{theme:'dark'}};
   document.body = {dataset:{sitekey:'test',policyRevision:'test'},hidden:false};
   const ids = ['account-form','account-submit','account-retry','account-status','account-widget','account-intro',
-    ...(action === 'register' ? ['request-fields','request-terms','request-label','request-label-hint','request-label-feedback',
-      'copy-request','request-id','copy-feedback','request-receipt','receipt-title'] : [])];
+    'copy-request','request-id','copy-feedback','request-receipt','receipt-title',
+    ...(action === 'register' ? ['request-fields','request-terms','request-label','request-label-hint','request-label-feedback'] : [])];
   for (const id of ids) elements.set(id, new Control(id,document));
   const get = id => elements.get(id) ?? null;
   document.getElementById = get;
@@ -49,7 +51,8 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
   };
   get('account-retry').hidden = true;
   get('account-retry').textContent = 'Restart browser check';
-  get('account-submit').textContent = action === 'register' ? 'Continue' : 'Use passkey';
+  get('request-receipt').hidden = true;
+  get('account-submit').textContent = action === 'register' ? 'Create passkey' : 'Use passkey';
 
   const calls = [], ceremonies = [], timers = new Map();
   let tick = 0, timerId = 0, checks = 0, widget;
@@ -83,7 +86,7 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
     toJSON() { return {}; }
   }
   window.PublicKeyCredential = PublicKeyCredential;
-  const navigator = {credentials:{}};
+  const navigator = {credentials:{},userActivation:{isActive:false}};
   for (const [method,name] of [['get','login'],['create','register']]) {
     navigator.credentials[method] = async options => {
       ceremonies.push(name);
@@ -106,7 +109,12 @@ export function accountPage({action = 'login', respond, prompt, now = Date.UTC(2
       get('request-label').value = value;
       get('request-label').dispatchEvent(new Event('input'));
     },
-    async submit() { get('account-form').dispatchEvent(new Event('submit',{cancelable:true})); await flush(); },
+    async submit(activated=false) {
+      navigator.userActivation.isActive = activated;
+      get('account-form').dispatchEvent(new Event('submit',{cancelable:true}));
+      await flush();
+      navigator.userActivation.isActive = false;
+    },
     foreground() {
       document.hidden = false;
       document.visibilityState = 'visible';

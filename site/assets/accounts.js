@@ -21,6 +21,11 @@
   const status = byId('account-status');
   const widgetHost = byId('account-widget');
   const passkeyLabel = register ? 'Create passkey' : 'Use passkey';
+  const signupWindow = 120000 + 20000; // Device prompt and submission timeout.
+  const unconfirmed = 'Submission unconfirmed. Use the saved passkey on Sign in to check for a pending request before trying again.';
+  const receipt = byId('request-receipt');
+  const validReceipt = id => typeof id === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
   let token;
   let options;
   let passkeyDeadline;
@@ -43,8 +48,15 @@
     if (register) {
       try { sessionStorage.setItem(draftKey, JSON.stringify({value:byId('request-label').value,until:Date.now()+600000})); }
       catch { /* Verification is required even with browser storage blocked. */ }
+      location.replace('/signup?refresh=1');
+      return;
     }
     location.reload();
+  }
+  function refreshSignup() {
+    admissionRejected = true;
+    retry.textContent = 'Refresh access check';
+    fail('No request submitted. Refresh the access check to allow time for device confirmation.');
   }
   window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
@@ -58,10 +70,8 @@
     lifetime.abort();
     clearWidget();
     clearPasskey();
-    if (register) {
-      form.reset();
-      byId('request-id').value = '';
-    }
+    if (register) form.reset();
+    if (receipt) byId('request-id').value = '';
   }
   window.addEventListener('pagehide', suspendAccount);
   window.addEventListener('lab-account-suspended', suspendAccount);
@@ -157,8 +167,14 @@
             Promise.resolve().then(() => { if (current()) prepareLogin(); });
             return;
           }
-          status.textContent = 'Browser check complete.';
+          status.textContent = 'Browser check complete. No request submitted yet.';
           primary.disabled = false;
+          const available = Number(document.body.dataset.deadline) - Date.now() - signupWindow;
+          if (Number.isFinite(available)) {
+            timer = setTimeout(() => {
+              if (current() && phase === 'ready') refreshSignup();
+            }, Math.max(0, available));
+          }
         },
         'expired-callback'() { if (current() && phase === 'ready') fail('The browser check expired. Run a fresh check to continue.'); },
         'error-callback'() {
@@ -180,7 +196,7 @@
     phase = 'checking';
     primary.hidden = false;
     primary.disabled = true;
-    primary.textContent = register ? 'Continue' : passkeyLabel;
+    primary.textContent = passkeyLabel;
     retry.hidden = true;
     status.textContent = 'Cloudflare is checking your browser…';
     widgetHost.hidden = false;
@@ -201,10 +217,13 @@
   }
 
   function showRequest(id) {
+    phase = 'complete';
     byId('request-id').value = id;
     form.hidden = true;
     byId('account-intro').hidden = true;
-    byId('request-receipt').hidden = false;
+    receipt.hidden = false;
+    receipt.closest('section.account-panel')?.setAttribute('aria-labelledby','receipt-title');
+    document.title = 'Pending owner review · Cyber Lab';
     byId('receipt-title').focus();
   }
 
@@ -235,6 +254,8 @@
       if (!event.isComposing) validateRequestLabel();
     });
     label.addEventListener('compositionend', validateRequestLabel);
+  }
+  if (receipt) {
     byId('copy-request').addEventListener('click', async () => {
       const input = byId('request-id');
       try {
@@ -251,8 +272,15 @@
   async function checkResponse(result) {
     if (result.ok) return;
     if (result.status === 401) {
+      if (register) {
+        admissionRejected = true;
+        retry.textContent = 'Refresh access check';
+        throw Error(phase === 'verifying'
+          ? 'Access changed before confirmation. No receipt was returned. Try the saved passkey on Sign in before creating another.'
+          : 'Access expired or another tab changed the session. No request submitted. Refresh the access check.');
+      }
       // An automatic request must not cause a reload loop on a rejected visit.
-      if (!register && phase === 'requesting') {
+      if (phase === 'requesting') {
         admissionRejected = true;
         retry.textContent = 'Restart sign-in';
         throw Error('Your access check expired. Restart sign-in to review the notice again.');
@@ -295,8 +323,9 @@
     // The wall clock includes sleep. The monotonic clock covers backward clock changes.
     const left = Math.min(passkeyDeadline.wall - Date.now(), passkeyDeadline.tick - performance.now());
     if (left <= 0) {
+      if (register) { refreshSignup(); return false; }
       if (Number(document.body.dataset.deadline) <= Date.now()) { clearPasskey(); renewAdmission(); return false; }
-      retry.textContent = register ? 'Restart access request' : 'Restart sign-in';
+      retry.textContent = 'Restart sign-in';
       fail('Your passkey request expired. Restart to get a fresh browser check.');
       return false;
     }
@@ -319,6 +348,11 @@
   }
 
   async function prepare() {
+    // A resumed visitor or owner session may have only seconds left.
+    if (register && Number(document.body.dataset.deadline) - Date.now() < signupWindow) {
+      refreshSignup();
+      return;
+    }
     if (Number(document.body.dataset.deadline) <= Date.now()) { renewAdmission(); return; }
     if (register) {
       validateRequestLabel();
@@ -356,18 +390,30 @@
       PublicKeyCredential.parseRequestOptionsFromJSON(raw);
     phase = 'prepared';
     if (!checkPasskeyDeadline()) return;
+    // Registration only starts from an explicit form submission. A slow
+    // options request can outlast the gesture or leave this tab unfocused.
+    if (register && !document.hidden && document.hasFocus() && navigator.userActivation?.isActive) {
+      await finish();
+      return;
+    }
     primary.textContent = passkeyLabel;
     primary.disabled = false;
-    status.textContent = 'Continue with your device or password manager.';
+    status.textContent = register ? 'No request sent yet. Select Create passkey again to open your device prompt.'
+      : 'Continue with your device or password manager.';
     if (register || document.activeElement === document.body) primary.focus({preventScroll: true});
   }
 
   async function finish() {
     if (!checkPasskeyDeadline()) return;
+    if (register && (passkeyDeadline.wall - Date.now() < signupWindow ||
+        passkeyDeadline.tick - performance.now() < signupWindow)) {
+      refreshSignup();
+      return;
+    }
     phase = 'prompting';
     primary.disabled = true;
-    status.textContent = 'Waiting for your passkey…';
-    // Keep the browser ceremony directly inside the user's passkey action.
+    status.textContent = register ? 'Confirm on your device. Keep this tab open until you see your request ID.'
+      : 'Waiting for your passkey…';
     const prompt = new AbortController();
     passkeyPrompt = prompt;
     const ceremony = {publicKey: options, signal: prompt.signal};
@@ -383,15 +429,24 @@
     clearPasskey();
     phase = 'verifying';
     if (!credential) throw new DOMException('Passkey unavailable', 'NotAllowedError');
+    if (register) status.textContent = 'Submitting your request and waiting for a receipt…';
     // An owner verification consumes the admission even when authentication
     // fails. A retry must fetch a fresh notice before starting another passkey.
     ownerAttemptSent = !register && document.body.dataset.owner === 'true';
     const result = await post('/api/accounts/' + action + '/verify', {credential: credential.toJSON()});
+    if (phase !== 'verifying') return;
+    if (!register && !ownerAttemptSent && receipt && result.status === 403) {
+      const details = await result.clone().json().catch(() => null);
+      if (phase !== 'verifying') return;
+      if (details?.code === 'pending_review' && validReceipt(details.requestId)) {
+        showRequest(details.requestId);
+        return;
+      }
+    }
     await checkResponse(result);
     const outcome = await result.json();
     if (phase !== 'verifying') return;
-    if (register && outcome.status === 'pending' && typeof outcome.requestId === 'string' && outcome.requestId.length) {
-      phase = 'complete';
+    if (register && result.status === 201 && outcome.status === 'pending' && validReceipt(outcome.requestId)) {
       showRequest(outcome.requestId);
     } else if (ownerAttemptSent && outcome.preflight === true) {
       phase = 'complete';
@@ -404,13 +459,18 @@
       phase = 'complete';
       location.replace(location.hash === '#review' ? '/review' : '/dashboard');
     } else {
-      throw new Error('The account service returned an unexpected result. Start a fresh check.');
+      throw new Error(register ? unconfirmed : 'The account service returned an unexpected result. Start a fresh check.');
     }
   }
 
   function handleError(error) {
+    if (register && phase === 'verifying' && error.name !== 'Error') {
+      fail(unconfirmed);
+      return;
+    }
     if (error.name === 'NotAllowedError' || error.name === 'AbortError') {
-      fail('The passkey step was cancelled or timed out. Start a fresh check to try again.');
+      fail(register ? 'The device prompt closed or timed out. No request submitted. Restart the browser check to try again.'
+        : 'The passkey step was cancelled or timed out. Start a fresh check to try again.');
     } else if (error.name === 'InvalidStateError') {
       fail('Your device already has this passkey. Open Sign in to use it or try a different passkey.');
     } else {
