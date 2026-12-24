@@ -491,6 +491,9 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   const initial=await (await browserCall(e,owner,path)).json();
   assert.equal(initial.cleanupStatus,'unknown');
   assert.equal(initial.lastCleanup,null);
+  assert.deepEqual(initial.hourlyDenials,Array.from({length:24},(_,i)=>({
+    start:initial.asOf-(24-i)*3600,count:0,partial:false
+  })));
 
   const entry=await enterLab(e);
   const login=(stage,body,extra={})=>admittedCall(e,entry,'/api/accounts/login/'+stage,
@@ -525,6 +528,8 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   const result=await browserCall(e,owner,path), summary=await result.json();
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   assert.equal(summary.repeatedSignInSources,2);
+  assert.deepEqual(summary.hourlyDenials.at(-1),{start:summary.asOf-3600,count:5,partial:true});
+  assert.equal(summary.hourlyDenials.reduce((sum,h)=>sum+h.count,0),5);
   assert.equal(summary.queueReads,1);
   assert.equal(summary.failedOwnerConfirmations,1);
   assert.equal(summary.permissionChanges,initial.permissionChanges+1);
@@ -532,6 +537,54 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   assert.equal(summary.rateLimitSamples,0);
   const payload=JSON.stringify(summary);
   for(const privateValue of ['192.0.2.',owner.id,pending.id,'Synthetic tester',challenge]) assert.ok(!payload.includes(privateValue));
+});
+
+test('hourly owner chart uses final denials and flags only affected rolling hours',async()=>{
+  const e=env(), path='/api/review/security-summary';
+  await call(e,'/login');
+  // Freeze SQLite halfway through a minute so one sample spans two buckets.
+  const now=Math.floor(Date.now()/60000)*60+30, db=e.LAB_EVENTS.engine;
+  db.function('unixepoch',()=>BigInt(now));
+  const owner=accountFixture(e,'active',true);
+  const add=db.prepare('INSERT INTO access_events(at,event,path) VALUES(?,?,?)');
+  const verify='/api/accounts/login/verify';
+  for (const age of [86400,86399,3600,3599,0,-1]) add.run(now-age,'login_denied',verify);
+  for (const event of ['login_start_denied','login_input_rejected','signed_in'])
+    add.run(now-100,event,verify);
+  add.run(now-100,'login_denied','/api/accounts/login/options');
+  add.run(now-100,'account_denied','/api/accounts/register/verify');
+  const sample=db.prepare('INSERT INTO security_samples VALUES(?,?,?)');
+  sample.run(now-4*3600-30,'telemetry_unavailable','login');
+  sample.run(now-8100-30,'denial_log_limited','login');
+  sample.run(now-120-30,'denial_log_limited','register');
+  sample.run(now-120-30,'rate_limited','login');
+  const summary=await (await browserCall(e,owner,path)).json();
+  assert.equal(summary.asOf,now);
+  assert.deepEqual(summary.hourlyDenials,Array.from({length:24},(_,i)=>({
+    start:now-(24-i)*3600,count:({0:1,22:1,23:2})[i]??0,partial:[19,20,21].includes(i)
+  })));
+  assert.equal(summary.repeatedSignInSources,0);
+  assert.equal(summary.rateLimitSamples,1);
+  assert.ok(!('buckets' in summary || 'retainedFrom' in summary));
+});
+
+test('truncated event history marks earlier hours partial and a failed summary never returns zeros',async()=>{
+  const e=env(), path='/api/review/security-summary';
+  await call(e,'/login');
+  const owner=accountFixture(e,'active',true);
+  // Reproduce the retained ID endpoints after trimming records across routes.
+  e.LAB_EVENTS.engine.exec(`DELETE FROM access_events;
+    INSERT INTO access_events(id,at,event,path) VALUES
+    (2,unixepoch()-5400,'login_denied','/api/accounts/login/verify'),
+    (25001,unixepoch(),'accepted','/access/accept')`);
+  const {hourlyDenials}=await (await browserCall(e,owner,path)).json();
+  assert.ok(hourlyDenials.slice(0,-1).every(hour=>hour.partial));
+  assert.equal(hourlyDenials.at(-2).count,1);
+  assert.equal(hourlyDenials.at(-1).partial,false);
+  e.LAB_EVENTS.engine.exec('DROP TABLE retention_health');
+  const failed=await browserCall(e,owner,path);
+  assert.equal(failed.status,503);
+  assert.doesNotMatch(await failed.text(),/hourlyDenials|retention_health|SELECT/);
 });
 
 test('observations are bounded by route and minute, expire, and grant no access when telemetry fails',async()=>{

@@ -8,27 +8,43 @@
     if (cls) node.className = cls;
     return node;
   };
-  const time = value => value ? new Date(value*1000).toLocaleString() : 'No report';
+  const time = value => value ? new Date(value*1000).toISOString().slice(0,19).replace('T',' ')+' UTC' : 'No report';
+  const clock = value => time(value).slice(11,16);
   const name = value => value.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
   const deviceName = slot => slot === 'mac' ? 'Mac' : 'iPhone';
-  const button = text => {
-    const b = element('button',text,'glass-button glass-button--secondary hover-base-1');
-    b.type = 'button';
-    return b;
-  };
+  const sections = ['Overview','Alerts','Access','Devices','Home SOC'];
+  const delivery = {healthy:'Accepted by provider',stale:'Check overdue',unknown:'Awaiting first alert',
+    failed:'Delivery failed',unconfigured:'Not configured',recovered:'Delivery restored'};
+  let view, timer, pending, revocation;
   function clear() {
-    generation++;
     clearTimeout(timer);
     pending?.abort();
     pending = null;
-    root?.remove();
-    root = null;
-    summary = null;
+    revocation?.abort();
+    revocation = null;
+    view?.root.remove();
+    view = null;
   }
-  function panel(title) {
-    const block = element('section',null,'workspace-panel glass-surface glass-surface--strong');
-    block.append(element('h2',title));
-    return block;
+
+  function button(text,cls,action) {
+    const b = element('button',text,cls);
+    b.type = 'button';
+    b.onclick = action;
+    return b;
+  }
+  function panel(title,tab) {
+    const card = element('section',null,'monitor-card glass-surface');
+    const heading = element('h2');
+    if (tab) {
+      const open = button(title,'monitor-jump hover-base-1 hover-base-1--compact',()=>select(tab));
+      const arrow = element('span','→','glass-link__arrow');
+      arrow.setAttribute('aria-hidden','true');
+      open.append(arrow);
+      open.dataset.focus = tab;
+      heading.append(open);
+    } else heading.textContent = title;
+    card.append(heading);
+    return card;
   }
   function row(container,title,detail,level) {
     const line = element('div',null,'monitor-row');
@@ -36,7 +52,14 @@
     if (level) line.dataset.level = level;
     container.append(line);
   }
-  let timer, root, pending, summary, generation = 0;
+  function disclosure(key,label) {
+    const details = element('details');
+    details.id = key;
+    const toggle = element('summary',label);
+    toggle.dataset.focus = key;
+    details.append(toggle);
+    return details;
+  }
   async function api(path,signal,data) {
     const res = await session.fetch('/api/review/'+path, {signal,...(data ?
       {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)} : {})});
@@ -44,23 +67,24 @@
     if (!res.ok) throw Error();
     return res.json();
   }
-  function devices(state) {
-    const card=panel('Owner devices');
+
+  function devices(state,compact=false) {
+    const card=panel('Owner devices',compact && 'Devices');
     row(card,'Device restriction',state.mode === 'enforced' ? 'Enforced' : 'Staged · not enforced');
     row(card,'Current device',state.current ? deviceName(state.current) : 'Unconfirmed');
-    row(card,'Network check',state.network ? 'Signal available' : 'Unavailable');
+    if (!compact) row(card,'Network check',state.network ? 'Signal available' : 'Unavailable');
     row(card,'Enrolled',state.devices.map(deviceName).join(', ') || 'None');
-    if (state.mode==='enforced' && state.current) {
+    if (!compact && state.mode==='enforced' && state.current) {
       for (const slot of state.devices.filter(slot=>slot!==state.current)) {
-        const revoke=button('Revoke '+deviceName(slot));
+        const revoke=button('Revoke '+deviceName(slot),'monitor-button glass-button glass-button--secondary hover-base-1');
+        revoke.dataset.focus=slot;
         const feedback=element('p',null,'account-feedback');
         feedback.setAttribute('role','status');
         card.append(revoke,feedback);
         let challenge;
         revoke.onclick=async()=>{
-          clearTimeout(timer);
           revoke.disabled=true;
-          const signal=AbortSignal.timeout(120000);
+          const signal=AbortSignal.any([revocation.signal,AbortSignal.timeout(120000)]);
           try {
             if (!challenge) {
               challenge=await api('devices/revoke',signal,{slot});
@@ -71,56 +95,138 @@
             const credential=await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(challenge),signal});
             if (!card.isConnected) return;
             await api('devices/revoke',signal,{slot,challenge:challenge.challenge,credential:credential.toJSON()});
-            refresh();
+            if (card.isConnected) {
+              revoke.hidden=true;
+              feedback.textContent='Access revoked. Updating the device list.';
+              refresh(true);
+            }
           } catch {
             feedback.textContent='Revocation not confirmed. Sign in again and check the device list.';
             revoke.hidden=true;
           } finally {
             revoke.disabled=false;
-            if (card.isConnected) timer=setTimeout(refresh,120000);
           }
         };
       }
     }
     return card;
   }
-  function activity(data) {
-    const card=panel('Access activity');
+
+  function activity(data,compact=false) {
+    const card=panel('Access activity',compact && 'Access');
     if (!data) {
       card.append(element('p','Activity summary unavailable.'));
       return card;
     }
-    row(card,'Sources with 5+ sign-in denials · 15 min',data.repeatedSignInSources);
+    row(card,'Sources with 5+ sign-in denials · 15 min',data.repeatedSignInSources,data.repeatedSignInSources ? 'critical' : '');
     card.append(element('h3','Last 24 hours'));
     row(card,'Failed owner confirmations',data.failedOwnerConfirmations);
     row(card,'Permission changes',data.permissionChanges);
     row(card,'Rate limit samples',data.rateLimitSamples);
     row(card,'Service failure samples',data.serviceFailureSamples);
-    row(card,'Last cleanup',(data.cleanupStatus==='stale' ? 'Overdue · ' : '')+time(data.lastCleanup));
-    card.append(element('p','Recorded activity as of '+time(data.asOf)+'. Samples group events by minute and route.'));
+    row(card,'Review queue reads',data.queueReads);
+    if (!compact) row(card,'Last cleanup',(data.cleanupStatus==='stale' ? 'Overdue · ' : '')+time(data.lastCleanup));
+    card.append(element('p','Recorded activity as of '+time(data.asOf)+'. Samples group events by minute and route.','monitor-note'));
     return card;
   }
-  function render({asOf,lab,home},state) {
-    const card=panel('Lab alerts');
-    const update=button('Refresh');
-    update.onclick=()=>{ summary=null; refresh(); };
-    const labels={healthy:'Accepted by provider',stale:'Check overdue',unknown:'Awaiting first alert',
-      failed:'Delivery failed',unconfigured:'Not configured',recovered:'Delivery restored'};
-    row(card,'Critical email',labels[lab.delivery] || 'Unknown');
-    row(card,'Delivery check',time(lab.lastCheck));
-    const active=element('h3','Open alerts');
-    card.append(active);
+
+  // A relative SVG scale keeps all 24 hourly intervals visible on a phone.
+  // The matching table exposes every exact interval and count without hover.
+  function graph(data) {
+    const figure=element('figure',null,'monitor-card monitor-chart glass-surface');
+    const title='Recorded sign-in denials';
+    figure.setAttribute('aria-label',title);
+    const caption=element('figcaption');
+    caption.append(element('h2',title),element('span','24 hours · UTC','glass-chip'));
+    figure.append(caption);
+    const hours=data?.hourlyDenials;
+    if (!Array.isArray(hours) || hours.length!==24 || !hours.every((h,i)=>
+      h?.start===data.asOf-(24-i)*3600 && Number.isSafeInteger(h.count) && h.count>=0 && typeof h.partial==='boolean')) {
+      figure.append(element('p','Hourly activity unavailable.'));
+      return figure;
+    }
+    const total=hours.reduce((n,h)=>n+h.count,0);
+    const peak=Math.max(1,...hours.map(h=>h.count));
+    const partial=hours.some(h=>h.partial);
+    const metric=element('div',null,'monitor-metric');
+    metric.append(element('strong',total.toLocaleString()),element('span','recorded'));
+    if (partial) metric.append(element('span','Partial coverage','monitor-warning'));
+    const plot=element('div',null,'monitor-plot');
+    const svg=(tag,attrs)=>{
+      const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+      for (const key in attrs) node.setAttribute(key,attrs[key]);
+      return node;
+    };
+    const bars=svg('svg',{viewBox:'0 0 240 100',preserveAspectRatio:'none','aria-hidden':'true'});
+    const stripe=svg('pattern',{id:'partial-hour',width:3,height:6,patternUnits:'userSpaceOnUse'});
+    stripe.append(svg('path',{d:'M-1 2L1 -2M0 6L3 0M2 8L4 4',class:'monitor-stripe'}));
+    bars.append(stripe);
+    const values=disclosure('hourly-values','Hourly values');
+    const table=element('table');
+    const header=table.createTHead().insertRow();
+    for (const label of ['Hour ending (UTC)','Recorded','Coverage']) header.append(element('th',label));
+    const body=table.createTBody();
+    const ticks=element('div',null,'monitor-ticks');
+    hours.forEach(({start,count,partial},i)=>{
+      if (i%6===0) ticks.append(element('span',clock(start)));
+      const size=count/peak*100;
+      const bar=svg('rect',{x:i*10+1,y:100-size,width:8,height:size,rx:.65});
+      if (partial) {
+        bar.setAttribute('fill','url(#partial-hour)');
+        // A separate marker leaves a zero-height bar at zero.
+        bars.append(svg('rect',{x:i*10+1,y:101,width:8,height:2,class:'monitor-gap'}));
+      }
+      bars.append(bar);
+      const entry=body.insertRow();
+      entry.insertCell().textContent=time(start+3600).slice(5,19);
+      entry.insertCell().textContent=count.toLocaleString();
+      entry.insertCell().textContent=partial ? 'Partial' : 'Recorded';
+      if (partial) entry.className='monitor-warning';
+    });
+    ticks.append(element('span',clock(data.asOf)));
+    plot.append(element('span',peak.toLocaleString()),element('span','0'),bars);
+    values.append(element('p','Each row covers the hour ending at the time shown. A partial hour may be missing records.'),table);
+    figure.append(metric,plot,ticks);
+    if (partial) figure.append(element('p','Striped bars and underlines mark incomplete hours.','monitor-warning monitor-note'));
+    figure.append(values);
+    return figure;
+  }
+
+  function alerts(lab,compact=false) {
+    const card=panel('Lab alerts',compact && 'Alerts');
+    if (compact) {
+      const top=lab.alerts[0];
+      card.classList.add('monitor-banner');
+      card.dataset.level=top?.severity || 'quiet';
+      if (top) {
+        card.append(element('span',name(top.severity),'monitor-severity'),
+          element('strong',name(top.event)),element('span',lab.alerts.length+' open','monitor-meta'));
+      } else card.append(element('span','No active alerts in the recorded events.'));
+      return card;
+    }
+    card.append(element('h3','Open alerts'));
     if (!lab.alerts.length) card.append(element('p','No active alerts in the recorded events.'));
     for (const alert of lab.alerts) row(card,name(alert.event),name(alert.severity)+' · '+alert.count+' · '+time(alert.at),alert.severity);
+    card.append(element('h3','Resolved in the last 24 hours'));
+    if (!lab.recovered.length) card.append(element('p','No recent resolutions.'));
     for (const alert of lab.recovered) row(card,name(alert.event),'Resolved · '+time(alert.at));
-    const footer=element('div',null,'monitor-row');
-    footer.append(element('span','Updated '+time(asOf)),update);
-    card.append(footer);
-    const soc=panel('Home SOC');
+    return card;
+  }
+  function deliveryStatus(lab,summary) {
+    const card=panel('Alert delivery');
+    row(card,'Critical email',delivery[lab.delivery] || 'Unknown',
+      lab.delivery==='failed' ? 'critical' : lab.delivery==='stale' ? 'warning' : '');
+    row(card,'Delivery check',time(lab.lastCheck));
+    if (summary) row(card,'Last cleanup',time(summary.lastCleanup),summary.cleanupStatus==='stale' ? 'warning' : '');
+    return card;
+  }
+  function homeStatus(home,compact=false) {
+    const soc=panel('Home SOC',compact && 'Home SOC');
     const example=home.source==='synthetic';
     soc.append(element('p',example ? 'Synthetic example · No home system connected' : 'Read-only · '+name(home.health.status),'monitor-source'));
     row(soc,example ? 'Sample time' : 'Last sync',time(home.health.lastSync));
-    if (home.health.gap || home.health.more) soc.append(element('p','Coverage is incomplete. Some records are missing or pending.'));
+    if (home.health.gap || home.health.more) soc.append(element('p','Coverage is incomplete. Some records are missing or pending.','monitor-warning'));
+    if (compact) return soc;
     if (home.hosts.length) {
       soc.append(element('h3','Sensors'));
       for (const host of home.hosts) row(soc,host.name,name(host.status)+' · '+time(host.lastSeen));
@@ -129,8 +235,7 @@
       soc.append(element('h3',example ? 'Sample alerts' : 'Recent alerts'));
       for (const alert of home.alerts) row(soc,name(alert.event),name(alert.severity)+' · '+time(alert.at),alert.severity);
     }
-    const records=element('details');
-    records.append(element('summary','Event details ('+home.events.length+')'));
+    const records=disclosure('home-events','Event details ('+home.events.length+')');
     for (const event of home.events) {
       const item=element('article');
       item.append(element('h4',name(event.event)+' · '+time(event.at)));
@@ -139,45 +244,151 @@
       if (event.revision) row(item,'Policy',event.revision);
       records.append(item);
     }
-    records.open = Boolean(root.querySelector('details[open]'));
     soc.append(records);
-    const focused=root.contains(document.activeElement) ? document.activeElement.tagName : '';
-    root.replaceChildren(card,soc,devices(state),activity(summary));
-    if (focused==='SUMMARY') records.firstElementChild.focus({preventScroll:true});
-    else if (focused==='BUTTON') update.focus({preventScroll:true});
+    return soc;
   }
-  async function refresh() {
-    if (!root || pending || document.hidden) return;
-    const turn=++generation;
+  function render() {
+    const {snapshot,state,summary,active,panels}=view;
+    const target=panels.get(active);
+    if (!snapshot) return;
+    const {lab,home}=snapshot;
+    const focus=target.contains(document.activeElement) && document.activeElement.dataset.focus;
+    const open=new Set(Array.from(target.querySelectorAll('details[open]'),d=>d.id));
+    // Polling must not replace a pending passkey confirmation. Cancel it if
+    // the server reports a device change or the owner leaves this panel.
+    if (active==='Devices' && revocation && view.deviceKey===JSON.stringify(state)) return;
+    revocation?.abort();
+    revocation=null;
+    switch (active) {
+      case 'Overview': {
+        const bottom=element('div',null,'monitor-strip');
+        bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
+        target.replaceChildren(alerts(lab,true),graph(summary),activity(summary,true),bottom);
+        break;
+      }
+      case 'Alerts': target.replaceChildren(alerts(lab),deliveryStatus(lab,summary)); break;
+      case 'Access': target.replaceChildren(graph(summary),activity(summary)); break;
+      case 'Devices':
+        revocation=new AbortController();
+        view.deviceKey=JSON.stringify(state);
+        target.replaceChildren(devices(state));
+        break;
+      case 'Home SOC': target.replaceChildren(homeStatus(home)); break;
+    }
+    for (const d of target.querySelectorAll('details')) d.open=open.has(d.id);
+    if (focus) {
+      const control=Array.from(target.querySelectorAll('[data-focus]')).find(n=>n.dataset.focus===focus);
+      (control || view.tabs.get(active)).focus({preventScroll:true});
+    }
+  }
+  function select(next) {
+    const {tabs,panels,active}=view;
+    if (active!==next) {
+      panels.get(active).hidden=true;
+      panels.get(active).replaceChildren();
+      view.active=next;
+      for (const [label,tab] of tabs) {
+        tab.setAttribute('aria-selected',String(label===next));
+        tab.dataset.selected=String(label===next);
+        tab.tabIndex=label===next ? 0 : -1;
+      }
+      panels.get(next).hidden=false;
+      if (view.snapshot) render();
+      else panels.get(next).append(element('p',view.status));
+    }
+    tabs.get(next).focus();
+  }
+  async function refresh(manual=false) {
+    if (!view || document.hidden || (pending && !manual)) return;
     clearTimeout(timer);
+    pending?.abort();
     const controller=new AbortController();
     pending=controller;
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]);
+    view.root.setAttribute('aria-busy','true');
     try {
-      // Count a full day of events less often than we check the current session.
-      const cached=summary && Date.now()-summary.loaded<300000;
+      const cached=!manual && view.summary && Date.now()-view.summary.loaded<300000;
       const [snapshot,state,values]=await Promise.all([
         api('monitor',signal),api('device-check',signal),
-        cached ? summary : api('security-summary',signal).catch(()=>null)
+        cached ? view.summary : api('security-summary',signal).catch(()=>null)
       ]);
-      if (turn===generation && !document.hidden) {
-        if (!cached) summary=values && {...values,loaded:Date.now()};
-        render(snapshot,state);
+      if (controller===pending && !document.hidden) {
+        if (!cached) view.summary=values && {...values,loaded:Date.now()};
+        view.snapshot=snapshot;
+        view.state=state;
+        view.checked.textContent='Checked '+time(snapshot.asOf);
+        render();
       }
     } catch {
-      if (turn===generation) root.replaceChildren(element('p','Monitoring unavailable. Retrying automatically.','account-feedback'));
+      if (controller===pending) {
+        revocation?.abort();
+        revocation=null;
+        view.snapshot=view.state=view.summary=null;
+        view.checked.textContent='Check failed';
+        view.status='Monitoring unavailable. Retrying automatically.';
+        view.panels.get(view.active).replaceChildren(element('p',view.status,'monitor-warning'));
+      }
     } finally {
-      if (turn===generation) {
+      if (controller===pending) {
         pending=null;
+        view.root.setAttribute('aria-busy','false');
         timer=setTimeout(refresh,30000);
       }
     }
   }
   function start() {
     const link=document.querySelector('#lab-main a[href="/review"]');
-    if (root || !link || document.hidden) return;
-    root=element('div',null,'monitor-grid');
-    link.closest('.workspace-panel').after(root);
+    if (view || !link || document.hidden) return;
+    const header=link.closest('.workspace-panel');
+    if (!header.parentElement.classList.contains('owner-console')) {
+      header.parentElement.classList.add('owner-console');
+      const heading=header.querySelector('#workspace-title');
+      const identity=element('div');
+      heading.textContent='Security hygiene';
+      heading.before(identity);
+      identity.append(element('p','Owner dashboard  /  Hosted site','eyebrow'),heading);
+      link.classList.remove('lab-title-link');
+      link.classList.add('glass-link','hover-base-1','hover-base-1--compact');
+    }
+    const root=element('div',null,'monitor-grid');
+    const toolbar=element('div',null,'monitor-toolbar');
+    const nav=element('div',null,'monitor-tabs');
+    nav.setAttribute('role','tablist');
+    nav.setAttribute('aria-label','Security views');
+    const checked=element('span','Checking…','monitor-meta');
+    checked.setAttribute('role','status');
+    const update=button('Refresh','glass-button glass-button--primary hover-base-1 hover-base-1--solid monitor-refresh',()=>refresh(true));
+    const panels=new Map(), tabs=new Map();
+    view={root,checked,tabs,panels,active:'Overview',status:'Loading security data…'};
+    for (const [i,label] of sections.entries()) {
+      const tab=button(label,'hover-base-1',()=>select(label));
+      const area=element('div',null,'monitor-panel');
+      tab.id='view-'+i;
+      area.id='panel-'+i;
+      tab.setAttribute('role','tab');
+      tab.setAttribute('aria-controls',area.id);
+      tab.setAttribute('aria-selected',String(i===0));
+      tab.dataset.selected=String(i===0);
+      tab.tabIndex=i===0 ? 0 : -1;
+      tab.onkeydown=event=>{
+        const keys={ArrowLeft:(i+sections.length-1)%sections.length,ArrowRight:(i+1)%sections.length,Home:0,End:sections.length-1};
+        if (Object.hasOwn(keys,event.key)) {
+          event.preventDefault();
+          select(sections[keys[event.key]]);
+        }
+      };
+      area.setAttribute('role','tabpanel');
+      area.setAttribute('aria-labelledby',tab.id);
+      area.tabIndex=0;
+      area.hidden=i!==0;
+      tabs.set(label,tab);
+      panels.set(label,area);
+      nav.append(tab);
+    }
+    panels.get(view.active).append(element('p',view.status));
+    toolbar.append(nav,checked,update);
+    root.append(toolbar,...panels.values());
+    header.after(root);
     refresh();
   }
   window.addEventListener('lab-private-ready', start);
