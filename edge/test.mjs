@@ -15,11 +15,15 @@ const host = 'https://lab.nicolasmgioanni.dev';
 const runtime = mkdtempSync(join(tmpdir(),'lab-edge-'));
 const encoder = new TextEncoder();
 const algorithm = {name:'ECDSA',namedCurve:'P-256'};
-let handle,revision,snapshot;
+let handle,ownerHandle,revision,snapshot,emailSnapshot,publicEmailSnapshot;
 before(async () => {
   execFileSync('python3',['edge/package.py',runtime],{cwd:root});
-  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,homeSnapshot};');
-  ({handle,POLICY_REVISION:revision,homeSnapshot:snapshot} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
+  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,homeSnapshot,emailSecuritySnapshot};');
+  ({handle,POLICY_REVISION:revision,homeSnapshot:snapshot,emailSecuritySnapshot:publicEmailSnapshot} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
+  const ownerDir=join(runtime,'owner');
+  execFileSync('python3',['edge/package.py','--owner',ownerDir],{cwd:root});
+  writeFileSync(join(ownerDir,'test-owner.mjs'),readFileSync(join(ownerDir,'owner.mjs'),'utf8')+'\nexport {handle,emailSecuritySnapshot};');
+  ({handle:ownerHandle,emailSecuritySnapshot:emailSnapshot}=await import(pathToFileURL(join(ownerDir,'test-owner.mjs'))));
 });
 after(() => rmSync(runtime,{force:true,recursive:true}));
 
@@ -1089,9 +1093,10 @@ test('a signed session carries current acceptance across tabs only until the ses
 });
 
 test('owner monitoring separates lab alerts from examples, grants no guest access or live data while staged',async(t)=>{
-  let portfolioCalls=0;
+  let portfolioCalls=0,guardCalls=0;
   t.mock.method(globalThis,'fetch',async()=>{portfolioCalls++; throw Error('offline fixture');});
   const e=env(),path='/api/review/monitor';
+  e.LAB_DMARC_GUARD={fetch(){guardCalls++; throw Error();}};
   await call(e,'/verify');
   const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
   assert.equal((await call(e,path,{cookie:owner.cookie})).status,401);
@@ -1099,12 +1104,15 @@ test('owner monitoring separates lab alerts from examples, grants no guest acces
   assert.equal((await browserCall(e,guest,'/api/review/device-check')).status,403);
   assert.equal((await browserCall(e,owner,path+'?query=all')).status,400);
   assert.equal(portfolioCalls,0);
+  assert.equal(guardCalls,0);
   const result=await browserCall(e,owner,path);
   assert.equal(result.status,200);
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
   assert.deepEqual(data.portfolio,{public:null,postmark:null,retryable:true});
   assert.equal(portfolioCalls,2);
+  assert.equal(data.emailSecurity,null);
+  assert.equal(guardCalls,0);
   assert.equal(data.home.source,'synthetic');
   assert.equal(data.home.alerts.length,1);
   assert.ok(data.lab.alerts.some(x=>x.event==='owner_role_changed'));
@@ -1207,4 +1215,115 @@ test('scheduled retention expires guest history independently of sign-in allowan
   assert.equal((await reviewItem(e,owner,guest.id)).grant.remaining,2);
   assert.equal((await browserCall(e,guest,'/dashboard')).status,200);
   assert.equal(select(e,'SELECT enabled FROM guest_login_policy')[0].enabled,0);
+});
+
+
+test('private email guard requires the expected production host and device policy, and validates its bounded contract',async()=>{
+  const now=Math.floor(Date.now()/1000);
+  const valid={version:1,asOf:now,armed:true,policy:'none',spf:'pass',dkim:'unknown',cleanWeeks:2,
+    verifiedPaths:6,failures:0,rollbackReady:true,nextReview:now+3600,state:'ready',incidents:[{at:now,kind:'operator'}]};
+  let calls=0, payload=valid;
+  const e={LAB_DMARC_GUARD_ENV:'production',LAB_DMARC_GUARD:{fetch:async(url,options)=>{
+    calls++; assert.equal(url,'https://guard.internal/v1/status'); assert.equal(options.method,'GET');
+    assert.equal(options.redirect,'error'); assert.equal(options.headers,undefined); assert.ok(options.signal);
+    return Response.json(payload);
+  }}};
+  assert.equal(await emailSnapshot({},'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
+  assert.equal(await emailSnapshot(e,'staged',now,'https://owner.lab.nicolasmgioanni.dev'),null);
+  assert.equal(await emailSnapshot({...e,LAB_DMARC_GUARD_ENV:'preview'},'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
+  assert.equal(await publicEmailSnapshot(e,'staged',now,'https://preview.pages.dev'),null);
+  assert.equal(await publicEmailSnapshot({...e,LAB_DMARC_GUARD_ENV:undefined},'staged',now,'https://lab.nicolasmgioanni.dev'),null);
+  assert.deepEqual(await publicEmailSnapshot(e,'staged',now,'https://lab.nicolasmgioanni.dev'),valid);
+  assert.equal(calls,1);
+  calls=0;
+  assert.deepEqual(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),valid);
+  for (const change of [{asOf:now-2701},{asOf:now+1},{version:2},{verifiedPaths:7},{failures:-1},
+    {cleanWeeks:3},{state:'<img>'},{incidents:Array(6).fill({at:now,kind:'operator'})},
+    {incidents:[{at:now,kind:'operator',secret:'private'}]},{secret:'private'}]) {
+    payload={...valid,...change};
+    assert.equal(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null,JSON.stringify(change));
+  }
+  payload={...valid,asOf:now-2699};
+  assert.deepEqual(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),payload);
+  e.LAB_DMARC_GUARD.fetch=async()=>new Response('bad',{headers:{'content-type':'application/json'}});
+  assert.equal(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
+  e.LAB_DMARC_GUARD.fetch=async()=>new Response('x'.repeat(8193),{headers:{'content-type':'application/json'}});
+  assert.equal(await emailSnapshot(e,'enforced',now,'https://owner.lab.nicolasmgioanni.dev'),null);
+});
+
+
+test('owner guard fetch follows signed session, owner role and enforced device verification',async(t)=>{
+  t.mock.method(globalThis,'fetch',async()=>{throw Error('offline fixture');});
+  const e=env(); await call(e,'/verify');
+  const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
+  const db=e.LAB_EVENTS.engine, fingerprint='a'.repeat(64),network=createHash('sha256').update('192.0.2.10').digest('base64');
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint,verified_at) VALUES('mac',?,unixepoch()),('iphone',?,unixepoch())").run(fingerprint,'b'.repeat(64));
+  db.prepare("UPDATE owner_device_policy SET mode='enforced'").run();
+  owner.digest=createHash('sha256').update('https://owner.lab.nicolasmgioanni.dev/live/'+owner.cookie.split('=')[1]).digest('base64url');
+  seedSession(e,owner);
+  db.prepare('INSERT INTO owner_session_context(session_digest,fingerprint,network) VALUES(?,?,?)').run(owner.digest,fingerprint,network);
+  const origin='https://owner.lab.nicolasmgioanni.dev',path='/api/review/monitor';
+  async function request(path,method,cookie,headers={},body) {
+    const req=new Request(origin+path,{method,body,headers:{'CF-Connecting-IP':'192.0.2.10',Origin:origin,Cookie:cookie,...headers}});
+    Object.defineProperty(req,'cf',{value:{country:'US',tlsClientAuth:{certPresented:'1',certVerified:'SUCCESS',certRevoked:'0',certFingerprintSHA256:fingerprint}}});
+    return ownerHandle(req,e);
+  }
+  async function signed(account) {
+    const challenge=await request('/api/session/challenge','POST',account.cookie,{'Content-Type':'application/json'},'{}');
+    assert.equal(challenge.status,200);
+    const {nonce}=await challenge.json();
+    const digest=createHash('sha256').update('').digest('hex');
+    const data=JSON.stringify(['lab-session-v1',nonce,'GET',origin+path,digest]);
+    const signature=signFixture('sha256',Buffer.from(data),{key:account.browser.privateKey,dsaEncoding:'ieee-p1363'}).toString('base64');
+    return request(path,'GET',account.cookie,{'X-Lab-Nonce':nonce,'X-Lab-Signature':signature});
+  }
+  let calls=0;
+  const now=Math.floor(Date.now()/1000);
+  const status={version:1,asOf:now,armed:false,policy:'none',spf:'unknown',dkim:'unknown',cleanWeeks:null,
+    verifiedPaths:null,failures:null,rollbackReady:false,nextReview:null,state:'observing',incidents:[]};
+  e.LAB_DMARC_GUARD_ENV='production';
+  e.LAB_DMARC_GUARD={fetch:async()=>{calls++;return Response.json(status);}};
+  assert.equal((await request(path,'GET',owner.cookie)).status,401);
+  assert.equal((await request(path,'GET',guest.cookie)).status,401);
+  assert.equal(calls,0);
+  const response=await signed(owner);
+  assert.equal(response.status,200);
+  assert.deepEqual((await response.json()).emailSecurity,status);
+  assert.equal(calls,1);
+});
+
+
+test('production Pages signed owner alone can read guard status through normal staged policy',async(t)=>{
+  t.mock.method(globalThis,'fetch',async()=>{throw Error('offline fixture');});
+  const e=env(); await call(e,'/verify');
+  const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
+  const now=Math.floor(Date.now()/1000);
+  const status={version:1,asOf:now,armed:false,policy:'none',spf:'unknown',dkim:'unknown',cleanWeeks:null,
+    verifiedPaths:null,failures:null,rollbackReady:false,nextReview:null,state:'observing',incidents:[]};
+  let calls=0;
+  e.LAB_DMARC_GUARD_ENV='production';
+  e.LAB_DMARC_GUARD={fetch:async()=>{calls++; return Response.json(status);}};
+  const path='/api/review/monitor';
+  assert.equal((await call(e,path,{cookie:owner.cookie})).status,401);
+  assert.equal((await browserCall(e,guest,path)).status,403);
+  assert.equal(calls,0);
+  const result=await browserCall(e,owner,path);
+  assert.equal(result.status,200);
+  assert.match(result.headers.get('Cache-Control'),/no-store/);
+  assert.deepEqual((await result.json()).emailSecurity,status);
+  assert.equal(calls,1);
+  const preview=await call(e,path,{cookie:owner.cookie,otherHost:'https://preview.pages.dev'});
+  assert.notEqual(preview.status,200);
+  assert.equal(calls,1);
+  delete e.LAB_DMARC_GUARD;
+  assert.equal((await (await browserCall(e,owner,path)).json()).emailSecurity,null);
+  e.LAB_DMARC_GUARD={fetch:async()=>{calls++; return Response.json(status);}};
+  const db=e.LAB_EVENTS.engine;
+  db.prepare("INSERT INTO owner_devices(slot,fingerprint,verified_at) VALUES('mac',?,unixepoch()),('iphone',?,unixepoch())")
+    .run('a'.repeat(64),'b'.repeat(64));
+  db.prepare("UPDATE owner_device_policy SET mode='enforced'").run();
+  seedSession(e,owner); // No approved device context: the existing check must deny it.
+  assert.equal((await call(e,'/api/session/challenge',{cookie:owner.cookie,method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
+  assert.equal(calls,1);
 });

@@ -4,6 +4,7 @@ compatibility_date = "2026-11-01"
 
 [env.production.vars]
 BOT_CONTROL = "turnstile"
+LAB_DMARC_GUARD_ENV = "production"
 TURNSTILE_SITE_KEY = "0x4AAAAAAGOFrRaGM9O2dFMS"
 
 [[env.production.d1_databases]]
@@ -14,3 +15,7 @@ database_id = "fa26b102-e4c3-439e-a8f5-860867313e31"
 [[env.production.services]]
 binding = "LAB_ADMISSION_LIMITER"
 service = "nmg-lab-admission-limiter"
+
+[[env.production.services]]
+binding = "LAB_DMARC_GUARD"
+service = "portfolio-dmarc-status"

@@ -369,10 +369,10 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
   min-width: 0;
 }
 .monitor-row[data-level] .monitor-value { color: var(--monitor-level); }
-.monitor-portfolio { grid-column: 1 / -1; }
-.monitor-portfolio-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-6); }
-.monitor-portfolio-columns section { min-width: 0; display: flex; flex-direction: column; }
-.monitor-portfolio-columns h3 { margin-top: 0; }
+.monitor-portfolio, .monitor-email { grid-column: 1 / -1; }
+.monitor-portfolio-columns, .monitor-email-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-6); }
+.monitor-portfolio-columns section, .monitor-email-columns section { min-width: 0; display: flex; flex-direction: column; }
+.monitor-portfolio-columns h3, .monitor-email-columns h3 { margin-top: 0; }
 .monitor-portfolio .monitor-row span:first-child { white-space: nowrap; }
 .monitor-portfolio-link {
   display: inline-flex; align-items: center; align-self: flex-start; min-height: 44px; margin-top: auto; padding-top: .5rem;
@@ -460,7 +460,7 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 .monitor-card :is(th,td):not(:first-child) { padding-left: .55rem; text-align: right; }
 
 @media (max-width: 860px) {
-  .monitor-portfolio-columns { grid-template-columns: minmax(0,1fr); gap: var(--space-5); }
+  .monitor-portfolio-columns, .monitor-email-columns { grid-template-columns: minmax(0,1fr); gap: var(--space-5); }
   .monitor-toolbar { gap: .5rem 1rem; }
   .monitor-toolbar .monitor-meta { margin-left: 0; margin-right: auto; }
   .monitor-tabs { order: 1; }

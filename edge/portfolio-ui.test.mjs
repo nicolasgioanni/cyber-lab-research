@@ -20,9 +20,9 @@ function dashboard() {
   const document={hidden:false,createElement:tag=>new Node(tag),querySelector:()=>null,addEventListener(){}};
   const FixedDate=class extends Date { static now() { return now*1000; } };
   const script=source.replace("  window.addEventListener('lab-private-ready', start);",
-    "  window.testPortfolio=portfolioStatus;\n  window.addEventListener('lab-private-ready', start);");
+    "  window.testPortfolio=portfolioStatus; window.testEmail=emailSecurityStatus;\n  window.addEventListener('lab-private-ready', start);");
   runInNewContext(script,{window,document,location:{pathname:'/dashboard'},Date:FixedDate,clearTimeout,AbortController});
-  return {render:window.testPortfolio,events,get requests(){ return requests; }};
+  return {render:window.testPortfolio,email:window.testEmail,events,get requests(){ return requests; }};
 }
 const links=node=>[...(node.tag==='a' ? [node] : []),...node.children.flatMap(links)];
 
@@ -187,4 +187,25 @@ test('refresh preserves a pending device confirmation when device state is uncha
   await ui.refresh(true);
   assert.equal(revocation.signal.aborted,false);
   assert.equal([...ui.timers.values()][0].delay,30000);
+});
+
+
+test('email security shows guard posture and review evidence without promising promotion',()=>{
+  const render=dashboard().email;
+  const data={asOf:now-20,armed:true,policy:'quarantine',spf:'pass',dkim:'fail',cleanWeeks:1,
+    verifiedPaths:3,failures:2,rollbackReady:true,nextReview:now+3600,state:'ready',
+    incidents:[{at:now-60,kind:'auth_loss'}]};
+  const text=render(data).textContent;
+  assert.match(text,/Email security.*Ready for review.*Quarantine.*SPF.*Pass.*DKIM.*Fail/s);
+  assert.match(text,/Clean weeks.*1 \/ 2.*Verified paths.*3 \/ 6.*Confirmed failures.*2/s);
+  assert.match(text,/Next review.*review does not promise promotion.*Authentication loss/s);
+  assert.match(text,/Check email delivery/);
+  assert.match(render({...data,failures:0,state:'rolled_back'}).textContent,/Check email delivery/);
+  assert.doesNotMatch(render({...data,failures:0,state:'observing'}).textContent,/Check email delivery/);
+  assert.match(render(null).textContent,/Status unavailable/);
+  const unavailable=render({...data,cleanWeeks:null,verifiedPaths:null}).textContent;
+  assert.match(unavailable,/Clean weeks.*Unavailable.*Verified paths.*Unavailable/s);
+  assert.doesNotMatch(unavailable,/Unavailable \/ [26]/);
+  assert.match(render({...data,asOf:now-2701}).textContent,/Status unavailable/);
+  assert.doesNotMatch(render({...data,state:'<img>',policy:'<img>',incidents:[{at:now,kind:'<img>'}]}).textContent,/<img>/);
 });

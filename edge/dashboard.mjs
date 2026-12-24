@@ -62,14 +62,65 @@ async function homeSnapshot(env,mode,now) {
   } catch { return {source:'home',health:{status:'disconnected',lastSync:null},hosts:[],alerts:[],events:[]}; }
 }
 
+// Only the authorized production owner route can call the private guard.
+// Project an exact, bounded contract; never pass provider fields through to the browser.
+function cleanEmailSecurity(data,now) {
+  const keys=(value,expected)=>value && typeof value==='object' && !Array.isArray(value) &&
+    Object.keys(value).length===expected.length && expected.every(key=>Object.hasOwn(value,key));
+  const time=value=>Number.isSafeInteger(value) && value>0 && value<=now;
+  const nullableCount=(value,max)=>value===null || (Number.isSafeInteger(value) && value>=0 && value<=max);
+  const fields=['version','asOf','armed','policy','spf','dkim','cleanWeeks','verifiedPaths','failures',
+    'rollbackReady','nextReview','state','incidents'];
+  if (!keys(data,fields) || data.version!==1 || !time(data.asOf) || now-data.asOf>2700 ||
+      typeof data.armed!=='boolean' || !['none','quarantine','reject','unknown'].includes(data.policy) ||
+      !['pass','fail','unknown'].includes(data.spf) || !['pass','fail','unknown'].includes(data.dkim) ||
+      !nullableCount(data.cleanWeeks,2) || !nullableCount(data.verifiedPaths,6) || !nullableCount(data.failures,9999) ||
+      typeof data.rollbackReady!=='boolean' || !(data.nextReview===null ||
+        (Number.isSafeInteger(data.nextReview) && data.nextReview>0 && data.nextReview<=8640000000000)) ||
+      !['observing','blocked','ready','promoted','rolled_back','locked','error'].includes(data.state) ||
+      !Array.isArray(data.incidents) || data.incidents.length>5 || data.incidents.some(incident=>
+        !keys(incident,['at','kind']) || !time(incident.at) ||
+        !['auth_loss','delivery_failure','operator','rollback'].includes(incident.kind))) throw Error('Invalid guard status');
+  return {version:1,asOf:data.asOf,armed:data.armed,policy:data.policy,spf:data.spf,dkim:data.dkim,
+    cleanWeeks:data.cleanWeeks,verifiedPaths:data.verifiedPaths,failures:data.failures,
+    rollbackReady:data.rollbackReady,nextReview:data.nextReview,state:data.state,
+    incidents:data.incidents.map(({at,kind})=>({at,kind}))};
+}
+async function emailSecuritySnapshot(env,mode,now,origin) {
+  const eligible=OWNER_PORTAL ? origin==='https://owner.lab.nicolasmgioanni.dev' && mode==='enforced' :
+    origin==='https://lab.nicolasmgioanni.dev' && ['staged','enforced'].includes(mode);
+  if (!eligible || env.LAB_DMARC_GUARD_ENV!=='production' || !env.LAB_DMARC_GUARD) return null;
+  const controller=new AbortController();
+  let timer;
+  try {
+    return await Promise.race([(async()=>{
+      const result=await env.LAB_DMARC_GUARD.fetch('https://guard.internal/v1/status',{
+        method:'GET',redirect:'error',signal:controller.signal});
+      if (!result.ok || result.redirected || !/^application\/json(?:\s*;|$)/i.test(result.headers.get('content-type') || '') || !result.body) throw Error();
+      const reader=result.body.getReader(),chunks=[];
+      let size=0;
+      for (;;) {
+        const {done,value}=await reader.read();
+        if (done) break;
+        size+=value.length;
+        if (size>8192) { await reader.cancel(); throw Error(); }
+        chunks.push(value);
+      }
+      return cleanEmailSecurity(JSON.parse(await new Blob(chunks).text()),Math.floor(Date.now()/1000));
+    })(),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort(); reject(Error('Guard timeout'));},2500);})]);
+  } catch { return null; }
+  finally { clearTimeout(timer); controller.abort(); }
+}
+
 async function ownerMonitor(request,env,ownerArgs) {
   if (new URL(request.url).search) return reviewJson({error:'Invalid dashboard request.'},400);
   if (request.method==='HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
   const db=env.LAB_EVENTS;
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
-  const [lab,home,portfolio]=await Promise.all([labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot()]);
+  const [lab,home,portfolio,emailSecurity]=await Promise.all([labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(),
+    emailSecuritySnapshot(env,state.mode,state.now,new URL(request.url).origin)]);
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
-  return reviewJson({asOf:state.now,lab,home,portfolio});
+  return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});
 }
 
 // The dashboard consumes only a small, public producer contract. The cache contains
