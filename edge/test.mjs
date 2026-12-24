@@ -450,8 +450,17 @@ function seedSession(e,account,principal=account.id) {
     .run(account.digest,account.browser.publicKey,account.browser.keyId,randomBytes(32).toString('base64url'));
 }
 
-async function preparedReview(e,owner,id,action,counter,flags) {
-  const decision = {id,action};
+const standardGrant={mode:'immediate',startAt:null,activateBy:null,duration:86400,expiresAt:null,limit:1};
+async function reviewItem(e,owner,id,status='active') {
+  const res=await browserCall(e,owner,'/api/review/requests?status='+status);
+  assert.equal(res.status,200);
+  return (await res.json()).items.find(item=>item.id===id);
+}
+async function preparedReview(e,owner,id,action,counter,flags,grant=standardGrant) {
+  const status=['approve','deny'].includes(action)?'pending':'active';
+  const {version}=await reviewItem(e,owner,id,status);
+  const decision = {id,action,version};
+  if (['approve','replace'].includes(action)) decision.grant=grant;
   const res = await reviewPost(e,owner,'/options',decision);
   assert.equal(res.status,200);
   const options = await res.json();
@@ -475,6 +484,9 @@ function accountFixture(e,status,owner=false) {
   const raw=Buffer.concat([Buffer.from([4]),Buffer.from(point.x,'base64url'),Buffer.from(point.y,'base64url')]);
   const browser={privateKey,publicKey:raw.toString('base64'),keyId:createHash('sha256').update(raw).digest('hex')};
   const account={id,digest,key,browser,cookie:'__Host-lab_account='+secret};
+  if (!owner && status==='active') sql.prepare(`INSERT INTO guest_grants
+    (account_id,grant_id,approved_at,mode,starts_at,duration_seconds,expires_at,max_uses)
+    VALUES (?,?,unixepoch(),'immediate',unixepoch(),86400,unixepoch()+86400,1)`).run(id,crypto.randomUUID());
   if (status==='active') seedSession(e,account);
   return account;
 }
@@ -530,7 +542,7 @@ test('owner summary separates sign-in failures, actual sign-ins, provider outage
   assert.equal(summary.repeatedSignInSources,2);
   assert.deepEqual(summary.hourlyDenials.at(-1),{start:summary.asOf-3600,count:5,partial:true});
   assert.equal(summary.hourlyDenials.reduce((sum,h)=>sum+h.count,0),5);
-  assert.equal(summary.queueReads,1);
+  assert.equal(summary.queueReads,2);
   assert.equal(summary.failedOwnerConfirmations,1);
   assert.equal(summary.permissionChanges,initial.permissionChanges+1);
   assert.equal(summary.serviceFailureSamples,1);
@@ -852,7 +864,7 @@ test('an in-flight activity or private operation cannot complete after the idle 
       statement='INSERT INTO account_session_activity';
     } else if (operation==='queue') {
       path='/api/review/requests';
-      statement='SELECT a.id,a.label,a.status';
+      statement='SELECT a.*,unixepoch() AS asOf';
     } else if (operation==='summary') {
       path='/api/review/security-summary';
       statement='SELECT unixepoch() AS asOf';
@@ -860,7 +872,7 @@ test('an in-flight activity or private operation cannot complete after the idle 
       path='/api/review/decision';
       const decision=await preparedReview(e,owner,pending.id,'approve',1);
       options={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)};
-      statement='INSERT INTO account_review_log(';
+      statement='INSERT INTO guest_review_log(';
     }
     const nonce=await sessionChallenge(e,owner);
     const prepare=db.prepare.bind(db);
@@ -909,20 +921,20 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   assert.match(reviewHtml,/private\.[a-f0-9]{16}\.js/);
   const list=await (await browserCall(e,owner,'/api/review/requests')).json();
   assert.equal(list.items.length,2);
-  assert.deepEqual(Object.keys(list.items[0]).sort(),['created_at','id','label','status']);
+  assert.deepEqual(Object.keys(list.items[0]).sort(),['created_at','grant','id','label','session','status','version']);
   const decide=(body,overrides={}) => reviewPost(e,owner,'',body,overrides);
   const plain = {id:applicant.id,action:'approve'};
   assert.equal((await decide(plain,{origin:'https://other.example'})).status,403);
   assert.equal((await decide({id:owner.id,action:'revoke'})).status,400);
   const approval = await preparedReview(e,owner,applicant.id,'approve',1);
   assert.equal((await decide(plain)).status,400);
-  assert.equal((await decide({...approval,action:'deny'})).status,409);
+  assert.equal((await decide({...approval,action:'deny',grant:undefined})).status,409);
   assert.equal((await decide({...approval,id:denied.id})).status,409);
   const pair=await Promise.all([decide(approval),decide(approval)]);
   assert.deepEqual(pair.map(x=>x.status).sort(),[200,409]);
   assert.equal((await decide(approval)).status,409);
   assert.equal((await decide(await preparedReview(e,owner,denied.id,'deny',2))).status,200);
-  assert.equal((await reviewPost(e,owner,'/options',{id:denied.id,action:'approve'})).status,409);
+  assert.equal((await reviewPost(e,owner,'/options',{...approval,id:denied.id})).status,409);
   seedSession(e,applicant);
   assert.equal((await browserCall(e,applicant,'/dashboard')).status,200);
   const revoke = await preparedReview(e,owner,applicant.id,'revoke',3);
@@ -933,7 +945,7 @@ test('only a recently authenticated owner may approve, deny or revoke; audit and
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET authenticated_at=unixepoch() WHERE digest=?').run(owner.digest);
   assert.equal((await decide(revoke)).status,200);
   assert.equal((await call(e,'/dashboard',{cookie:applicant.cookie})).status,303);
-  assert.deepEqual(select(e,'SELECT actor,decision FROM account_review_log ORDER BY rowid').map(row=>[row.actor,row.decision]),
+  assert.deepEqual(select(e,'SELECT actor,decision FROM guest_review_log ORDER BY rowid').map(row=>[row.actor,row.decision]),
     [[owner.id,'approve'],[owner.id,'deny'],[owner.id,'revoke']]);
   const logout=await browserCall(e,owner,'/api/accounts/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(logout.status,204); assert.match(logout.headers.get('Set-Cookie'),/Max-Age=0/);
@@ -973,7 +985,7 @@ test('owner freshness is checked at transaction time as the database clock cross
   const proof=await preparedReview(e,owner,applicant.id,'approve',1);
   const prepare=db.prepare.bind(db);
   db.prepare=sql => {
-    if (sql.startsWith('INSERT INTO account_review_log(')) clock+=2;
+    if (sql.startsWith('INSERT INTO guest_review_log(')) clock+=2;
     return prepare(sql);
   };
   const res=await browserCall(e,owner,'/api/review/decision',{method:'POST',
@@ -981,7 +993,7 @@ test('owner freshness is checked at transaction time as the database clock cross
   assert.equal(res.status,401);
   assert.equal((await res.json()).reauthenticate,true);
   assert.equal(db.engine.prepare('SELECT status FROM account_requests WHERE id=?').get(applicant.id).status,'pending');
-  assert.equal(db.engine.prepare('SELECT count(*) n FROM account_review_log').get().n,0);
+  assert.equal(db.engine.prepare('SELECT count(*) n FROM guest_review_log').get().n,0);
 });
 
 test('owner confirmation requires user verification, a live challenge and the issuing session', async () => {
@@ -994,15 +1006,15 @@ test('owner confirmation requires user verification, a live challenge and the is
   const other=accountFixture(e,'pending');
   seedSession(e,other,owner.id);
   assert.equal((await reviewPost(e,other,'',proof)).status,409);
-  e.LAB_EVENTS.engine.prepare('UPDATE account_review_challenges SET expires_at=unixepoch()-1').run();
+  e.LAB_EVENTS.engine.prepare('UPDATE guest_review_challenges SET expires_at=unixepoch()-1').run();
   assert.equal((await reviewPost(e,owner,'',proof)).status,409);
   // Unusable proofs may remain stored until a new issuance or parent session cleanup.
-  assert.ok(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n > 0);
+  assert.ok(select(e,'SELECT count(*) AS n FROM guest_review_challenges')[0].n > 0);
   e.LAB_EVENTS.engine.prepare('UPDATE account_sessions SET expires_at=unixepoch()-1 WHERE digest=?').run(owner.digest);
   await prune.scheduled(null,e);
-  assert.equal(select(e,'SELECT count(*) AS n FROM account_review_challenges')[0].n,0);
+  assert.equal(select(e,'SELECT count(*) AS n FROM guest_review_challenges')[0].n,0);
   assert.equal(select(e,'SELECT status FROM account_requests WHERE id=?',applicant.id)[0].status,'pending');
-  assert.equal(select(e,'SELECT count(*) AS n FROM account_review_log')[0].n,0);
+  assert.equal(select(e,'SELECT count(*) AS n FROM guest_review_log')[0].n,0);
 });
 
 async function enterLab(e) {
@@ -1122,4 +1134,72 @@ test('home connector projects only the allowed fields and fails closed on expire
   assert.equal((await read(source)).health.status,'stale');
   source.events[0].at=now-604800;
   assert.equal((await read(source)).health.status,'disconnected');
+});
+
+test('owner approval and replacement bind the limits and session to the exact passkey confirmation',async()=>{
+  const e=env();
+  await call(e,'/login');
+  const db=e.LAB_EVENTS.engine,owner=accountFixture(e,'active',true),guest=accountFixture(e,'pending');
+  const decide=proof=>reviewPost(e,owner,'',proof);
+  const now=Math.floor(Date.now()/1000), id=guest.id;
+  const grant={...standardGrant,mode:'first',activateBy:now+3600,limit:3};
+  const approve=await preparedReview(e,owner,id,'approve',1,undefined,grant);
+  for(const change of [{limit:21},{limit:0},{limit:1.5},{duration:604801},{activateBy:null},{extra:true}])
+    assert.equal((await reviewPost(e,owner,'/options',{...approve,grant:{...grant,...change}})).status,400);
+  assert.equal((await decide({...approve,grant:{...grant,limit:20}})).status,409);
+  assert.equal((await decide(approve)).status,200);
+  const pending=await reviewItem(e,owner,id);
+  assert.equal(pending.grant.activatedAt,null);
+  assert.equal(pending.grant.expiresAt,grant.activateBy+grant.duration);
+  seedSession(e,guest);
+  const live=await reviewItem(e,owner,id);
+  assert.equal(live.grant.remaining,2);
+  assert.match(await (await browserCall(e,guest,'/dashboard')).text(),/2 more sign-ins available/);
+  assert.ok(live.session.validUntil<=now+305);
+  const staleEnd=await preparedReview(e,owner,id,'end',2);
+  db.prepare('DELETE FROM account_sessions WHERE account_id=?').run(id);
+  seedSession(e,guest);
+  assert.equal((await decide(staleEnd)).status,409);
+  assert.equal((await browserCall(e,guest,'/dashboard')).status,200);
+  const freshEnd=await preparedReview(e,owner,id,'end',3);
+  assert.equal((await decide(freshEnd)).status,200);
+  assert.equal((await decide(freshEnd)).status,409);
+  const ended=await reviewItem(e,owner,id);
+  assert.equal(ended.grant.remaining,1);
+  assert.equal(ended.session,null);
+  seedSession(e,guest);
+  assert.match(await (await browserCall(e,guest,'/dashboard')).text(),/last approved session/);
+  const schedule={...standardGrant,mode:'scheduled',startAt:now+600,duration:null,expiresAt:now+3600,limit:20};
+  const replace=await preparedReview(e,owner,id,'replace',4,undefined,schedule);
+  assert.equal((await decide(replace)).status,200);
+  const changed=await reviewItem(e,owner,id);
+  assert.equal(changed.grant.remaining,20);
+  assert.equal(changed.grant.expiresAt,schedule.expiresAt);
+  assert.equal(changed.session,null);
+  assert.equal((await decide(replace)).status,409);
+  assert.equal((await decide(await preparedReview(e,owner,id,'revoke',5))).status,200);
+  assert.equal((await decide(replace)).status,409);
+  const timeline=await (await browserCall(e,owner,'/api/review/requests?history='+id)).json();
+  assert.deepEqual(timeline.events.map(r=>r.event).sort(),['approve','end','replace','revoke','sign_in','sign_in','sign_in']);
+  for(const row of timeline.events) assert.deepEqual(Object.keys(row).sort(),['at','calculated','detail','event']);
+  assert.ok(!JSON.stringify(timeline).includes(guest.digest));
+});
+
+test('scheduled retention expires guest history independently of sign-in allowance and the owner pause',async()=>{
+  const e=env();
+  await call(e,'/login');
+  const db=e.LAB_EVENTS.engine, owner=accountFixture(e,'active',true), guest=accountFixture(e,'pending');
+  const proof=await preparedReview(e,owner,guest.id,'approve',1,undefined,{...standardGrant,limit:3});
+  assert.equal((await reviewPost(e,owner,'',proof)).status,200);
+  seedSession(e,guest);
+  db.exec('UPDATE guest_session_events SET at=unixepoch()-604801; UPDATE guest_login_policy SET enabled=0');
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT * FROM guest_session_events').length,0);
+  assert.equal(select(e,'SELECT * FROM guest_review_log').length,1);
+  db.exec('UPDATE guest_review_log SET at=unixepoch()-7776001');
+  await prune.scheduled(null,e);
+  assert.equal(select(e,'SELECT * FROM guest_review_log').length,0);
+  assert.equal((await reviewItem(e,owner,guest.id)).grant.remaining,2);
+  assert.equal((await browserCall(e,guest,'/dashboard')).status,200);
+  assert.equal(select(e,'SELECT enabled FROM guest_login_policy')[0].enabled,0);
 });

@@ -82,7 +82,11 @@ function fromBase64(value) { return Uint8Array.from(atob(value), character => ch
 const algorithm = {name: 'ECDSA', namedCurve: 'P-256'};
 
 async function initializeDatabase(db) {
-  await db.batch(SCHEMA.map(statement => db.prepare(statement)));
+  // Avoid replacing session views and triggers on every Worker cold start.
+  // The v3 marker commits atomically with the account migration.
+  const upgraded=await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guest_access_v3'").first();
+  for (const migration of SCHEMA.slice(upgraded ? 1 : 0))
+    await db.batch(migration.map(statement => db.prepare(statement)));
   // Existing deployments already have access_events. Old rows retain a null revision.
   const hasColumn = () => db.prepare('SELECT policy_revision FROM access_events LIMIT 1').first();
   try {
@@ -459,7 +463,9 @@ async function serve(request, env, fetcher) {
       else await sampleSecurity(env,'visit_unavailable',path);
     }
     const jar = request.headers.get('Cookie') || '';
-    const resume = OWNER_PORTAL ? '' : jar.includes(ENTRY_COOKIE+'=') ? 'visit' : jar.includes('__Host-lab_account=') ? 'session' : '';
+    const visitor = jar.includes(ENTRY_COOKIE+'=');
+    const resume = OWNER_PORTAL ? '' : jar.includes('__Host-lab_account=') ?
+      (visitor ? 'both' : 'session') : (visitor ? 'visit' : '');
     const html = DOCUMENTS['/entry'].replace('__TURNSTILE_SITEKEY__',env.TURNSTILE_SITE_KEY)
       .replace('<body ', '<body data-resume="'+resume+'" ');
     // The retired one-hour cookie from the previous site can never authorize a request here.

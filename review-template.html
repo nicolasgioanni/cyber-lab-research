@@ -1,15 +1,65 @@
 <div class="page-container">
-  <section class="glass-surface glass-surface--strong workspace-panel" aria-labelledby="review-title">
+  <section class="glass-surface glass-surface--strong workspace-panel guest-review" aria-labelledby="review-title">
     <a href="/dashboard" class="lab-title-link">Dashboard</a>
     <h1 class="page-title" id="review-title">Access requests</h1>
-    <p class="page-description">Match the full request ID with the person who contacted you before approving access. Each applicant chooses their own label. Each guest approval grants one session. Confirm each decision with your passkey.</p>
+    <p class="page-description">Applicants choose their own labels. Match the full request ID with the guest before you approve access. Your passkey confirms each change.</p>
+    <div class="guest-toolbar">
+      <div id="review-filters" role="group" aria-label="Filter requests"></div>
+      <button type="button" id="review-refresh">Refresh list</button>
+    </div>
     <p id="review-status" role="status" class="account-feedback"></p>
     <div id="review-list"></div>
+    <button type="button" id="review-next" hidden>Load more</button>
     <dialog id="review-confirm" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-details">
       <h2 id="review-confirm-title">Confirm access decision</h2>
       <p id="review-confirm-details"></p>
+      <fieldset id="guest-settings" hidden>
+        <legend class="account-legend">Guest access limits</legend>
+        <label>Maximum sign-ins
+          <input id="guest-limit" type="number" min="1" max="20" step="1" inputmode="numeric" required>
+        </label>
+        <label>Access starts
+          <select id="guest-mode">
+            <option value="immediate">On approval</option>
+            <option value="scheduled">At a scheduled time</option>
+            <option value="first">On first sign-in</option>
+          </select>
+        </label>
+        <label id="guest-start-label" hidden>Start time
+          <input id="guest-start" type="datetime-local" required>
+        </label>
+        <label id="guest-activate-label" hidden>First sign-in deadline
+          <input id="guest-activate" type="datetime-local" required>
+        </label>
+        <label>Access ends
+          <select id="guest-end-mode">
+            <option value="duration">After a duration</option>
+            <option value="fixed">At a specific time</option>
+          </select>
+        </label>
+        <div class="guest-duration" id="guest-duration">
+          <label>Duration
+            <input id="guest-length" type="number" min="1" step="1" inputmode="numeric" required>
+          </label>
+          <label>Unit
+            <select id="guest-unit">
+              <option value="60">Minutes</option>
+              <option value="3600">Hours</option>
+              <option value="86400">Days</option>
+            </select>
+          </label>
+        </div>
+        <label id="guest-expiry-label" hidden>End time
+          <input id="guest-expiry" type="datetime-local" required>
+        </label>
+        <p class="guest-note" id="guest-zone"></p>
+        <p class="guest-note">Allow 1–20 sign-ins and one session at a time. Access ends within seven days of approval, including any wait to start.</p>
+      </fieldset>
+      <p id="guest-preview" role="status" hidden></p>
+      <p id="review-prompt" role="status"></p>
       <div class="portal-actions">
         <button id="review-cancel" type="button" autofocus>Cancel</button>
+        <button id="review-prepare" type="button" hidden>Review limits</button>
         <button id="review-apply" type="button" disabled>Confirm with passkey</button>
       </div>
     </dialog>

@@ -21,11 +21,13 @@
         <span class="active-route-indicator" aria-hidden="true" data-visible="false"></span>
         <a href="/" class="main-navigation__link hover-base-1 hover-base-1--route" data-navigation-link="true"><span>Home</span></a>
         <a href="/dashboard" class="main-navigation__link hover-base-1 hover-base-1--route" data-navigation-link="true"><span>Dashboard</span></a>
+        <button type="button" data-sign-out class="main-navigation__link hover-base-1 hover-base-1--route"><span>Sign out</span></button>
       </nav>
       <div class="mobile-navigation mobile-navigation__rail">
         <nav aria-label="Mobile navigation" class="mobile-navigation__routes">
           <a href="/" class="mobile-navigation__link hover-base-1 hover-base-1--compact">Home</a>
           <a href="/dashboard" class="mobile-navigation__link hover-base-1 hover-base-1--compact">Dashboard</a>
+          <button type="button" data-sign-out class="mobile-navigation__link hover-base-1 hover-base-1--compact">Sign out</button>
         </nav>
       </div>
       <div class="blob-header__actions">
@@ -43,6 +45,7 @@
   <main class="site-main" id="lab-main" tabindex="-1"><div class="page-container">
   <section class="glass-surface glass-surface--strong workspace-panel" aria-labelledby="workspace-title">
     <h1 class="page-title" id="workspace-title">Dashboard</h1>
+    <!--GUEST_ALLOWANCE-->
     <div class="portal-actions">
       <!--OWNER_REVIEW_LINK-->
       <button type="button" id="account-logout" class="glass-button glass-button--secondary hover-base-1">Sign out</button>

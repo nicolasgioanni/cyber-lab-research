@@ -30,6 +30,11 @@ def render_page(content, destination, title, description, values, kind, *, owner
     mobile_routes = '\n'.join(
         f'          <a href="{path}" class="mobile-navigation__link hover-base-1 hover-base-1--compact">{label}</a>'
         for path, label in routes)
+    if kind in ('dashboard', 'review'):
+        desktop_routes += ('\n        <button type="button" data-sign-out class="main-navigation__link '
+                           'hover-base-1 hover-base-1--route"><span>Sign out</span></button>')
+        mobile_routes += ('\n          <button type="button" data-sign-out class="mobile-navigation__link '
+                          'hover-base-1 hover-base-1--compact">Sign out</button>')
     needs_check = kind in ('entry', 'login', 'signup')
     options = []
     for name, label in [('system', 'System'), ('light', 'Light'), ('navy', 'My mode'), ('dark', 'Dark')]:
