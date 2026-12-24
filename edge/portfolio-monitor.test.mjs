@@ -22,7 +22,7 @@ function fixture(t,runs,jobs) {
   });
   Date.now=()=>Date.parse('2026-10-10T00:00:00Z');
   globalThis.fetch=async(url,options)=>{
-    calls.push(url); assert.equal(options.redirect,'error'); assert.ok(options.signal); assert.ok(options.headers['User-Agent']);
+    calls.push(url); assert.equal(options.redirect,'manual'); assert.ok(options.signal); assert.ok(options.headers['User-Agent']);
     if (url.includes('/workflows/')) return Response.json({workflow_runs:runs});
     const match=/\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(url); assert.ok(match);
     const value=jobs[match[1]]; if (!value) return new Response('',{status:503});
@@ -118,4 +118,39 @@ test('duplicate contract markers fail closed',async t=>{
 test('jobs without a valid total count fail closed',async t=>{
   fixture(t,[monday],{12:{jobs:[pub,post]}});
   assert.equal(await portfolioSnapshot(),null);
+});
+
+test('redirects are not followed or accepted as a monitoring result',async t=>{
+  fixture(t,[monday],{12:[pub,post]});
+  const redirects=[];
+  globalThis.fetch=async (_url,options)=>{
+    redirects.push(options.redirect);
+    return new Response(JSON.stringify({workflow_runs:[]}),{status:302,headers:{Location:'https://example.invalid/','Content-Type':'application/json'}});
+  };
+  assert.equal(await portfolioSnapshot(),null);
+  assert.deepEqual(redirects,['manual']);
+});
+test('non-200, redirected and malformed content-type responses fail closed',async t=>{
+  fixture(t,[monday],{12:[pub,post]});
+  const cases=[
+    ()=>new Response(JSON.stringify({workflow_runs:[]}),{status:201,headers:{'Content-Type':'application/json'}}),
+    ()=>new Response(JSON.stringify({workflow_runs:[]}),{status:200,headers:{'Content-Type':'application/jsonp'}}),
+    ()=>new Response(JSON.stringify({workflow_runs:[]}),{status:200,headers:{'Content-Type':'application/json; malformed'}}),
+    ()=>new Response(JSON.stringify({workflow_runs:[]}),{status:200,headers:{'Content-Type':'text/plain'}}),
+    ()=>{const response=Response.json({workflow_runs:[]}); Object.defineProperty(response,'redirected',{value:true}); return response;}
+  ];
+  for (const make of cases) {
+    const redirects=[];
+    globalThis.caches=undefined;
+    globalThis.fetch=async (_url,options)=>{redirects.push(options.redirect); return make();};
+    assert.equal(await portfolioSnapshot(),null);
+    assert.deepEqual(redirects,['manual']);
+  }
+});
+
+test('accepts GitHub JSON with a UTF-8 charset',async t=>{
+  fixture(t,[],{});
+  globalThis.fetch=async()=>new Response(JSON.stringify({workflow_runs:[]}),{
+    status:200,headers:{'Content-Type':'application/json; charset=utf-8'}});
+  assert.deepEqual(await portfolioSnapshot(),{public:null,postmark:null});
 });

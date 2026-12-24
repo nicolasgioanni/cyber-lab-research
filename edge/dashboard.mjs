@@ -80,8 +80,8 @@ const PORTFOLIO_WORKFLOW=466196683, PORTFOLIO_REPO=1285636508;
 
 async function portfolioJson(url,signal) {
   const res=await fetch(url,{headers:{'Accept':'application/vnd.github+json','User-Agent':'cyber-lab-owner-dashboard',
-    'X-GitHub-Api-Version':'2022-11-28'},redirect:'error',signal});
-  if (!res.ok || !res.headers.get('content-type')?.toLowerCase().startsWith('application/json') || !res.body) throw Error();
+    'X-GitHub-Api-Version':'2022-11-28'},redirect:'manual',signal});
+  if (res.status!==200 || res.redirected || !/^[ \t]*application\/json[ \t]*(?:;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8")[ \t]*)?$/i.test(res.headers.get('content-type') || '') || !res.body) throw Error();
   const reader=res.body.getReader(), chunks=[];
   let size=0;
   for (;;) {
