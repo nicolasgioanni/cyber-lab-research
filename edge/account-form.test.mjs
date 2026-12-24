@@ -118,18 +118,20 @@ test('leaving during preparation does not post a late request', async () => {
   assert.equal(ui.ceremonies.length, 0);
 });
 
-test('signup still waits for Continue with a valid label and checked terms', async () => {
+test('signup waits for a valid submission and offers a second click if user activation expires', async () => {
   const ui = accountPage({action:'register',respond: () => options('register')});
   ui.inputLabel('Test applicant');
   ui.get('request-terms').checked = true;
   ui.checkBrowser();
   await ui.flush();
   ui.foreground();
-  assert.equal(ui.get('account-submit').textContent, 'Continue');
+  assert.equal(ui.get('account-submit').textContent, 'Create passkey');
   assert.equal(ui.calls.length, 0);
   await ui.submit();
   assert.deepEqual(ui.calls.map(c => c.path), ['/api/accounts/register/options']);
   assert.equal(ui.ceremonies.length, 0);
+  assert.match(ui.get('account-status').textContent,/No request sent yet/);
+  assert.equal(ui.get('request-receipt').hidden,true);
 });
 
 for (const [action, prompt] of [['login', 'Use passkey'], ['register', 'Create passkey']]) {
@@ -140,7 +142,7 @@ for (const [action, prompt] of [['login', 'Use passkey'], ['register', 'Create p
     ui.advance(290_000);
     assert.equal(primary.disabled, false);
     ui.advance(10_001);
-    assert.match(ui.get('account-status').textContent, /expired/i);
+    assert.match(ui.get('account-status').textContent, /expired|No request submitted/i);
     assert.ok(primary.hidden || primary.disabled);
     assert.equal(retry.hidden, false);
     if (action === 'register') {
@@ -148,11 +150,13 @@ for (const [action, prompt] of [['login', 'Use passkey'], ['register', 'Create p
       assert.equal(ui.get('request-fields').disabled, false);
     }
     ui.clickRetry();
-    ui.checkBrowser();
     if (action === 'register') {
-      ui.get('request-terms').checked = true;
-      await ui.submit();
-    } else await ui.flush();
+      assert.deepEqual(ui.redirects,['/signup?refresh=1']);
+      assert.equal(ui.ceremonies.length,0);
+      return;
+    }
+    ui.checkBrowser();
+    await ui.flush();
     assert.equal(primary.disabled, false);
     assert.equal(primary.textContent, prompt);
     assert.equal(ui.calls.length, 2);
@@ -256,4 +260,108 @@ test('a rejected owner assertion restarts at the notice after the server retry w
   assert.equal(ui.location.reloads, 1);
   assert.equal(ui.location.hash, '#review');
   assert.equal(ui.widgetChecks(), 1);
+});
+
+const receiptId = '390f2e0b-ef04-4af4-b454-5a030bb82773';
+function guestPage(verify, prompt) {
+  const ui = accountPage({action:'register',prompt,respond:path=>
+    path.endsWith('/options') ? options('register') : verify()});
+  ui.document.body.dataset.deadline = String(ui.now()+201000);
+  ui.checkBrowser();
+  ui.inputLabel('Guest fixture');
+  ui.get('request-terms').checked = true;
+  return ui;
+}
+
+test('one deliberate action prompts once and only a confirmed 201 receipt replaces the form',async()=>{
+  let confirm;
+  const ui = guestPage(()=>new Promise(resolve=>{confirm=resolve;}));
+  await ui.submit(true);
+  await ui.submit(true);
+  assert.deepEqual(ui.ceremonies,['register']);
+  assert.deepEqual(ui.calls.map(c=>c.path),['/api/accounts/register/options','/api/accounts/register/verify']);
+  assert.equal(ui.get('request-receipt').hidden,true);
+  assert.match(ui.get('account-status').textContent,/waiting for a receipt/);
+  confirm(Response.json({status:'pending',requestId:receiptId},{status:201}));
+  await ui.flush();
+  assert.equal(ui.get('account-form').hidden,true);
+  assert.equal(ui.get('request-receipt').hidden,false);
+  assert.equal(ui.get('request-id').value,receiptId);
+  assert.equal(ui.document.activeElement,ui.get('receipt-title'));
+  ui.advance(310000);
+  assert.equal(ui.location.reloads,0);
+  ui.window.dispatchEvent(new Event('pagehide'));
+  assert.equal(ui.get('request-id').value,'');
+});
+
+test('an almost expired 201-second visit never opens a short-lived registration prompt or silently reloads',async()=>{
+  for (const prepared of [false,true]) {
+    const ui = guestPage(()=>assert.fail('unexpected submission'));
+    if (prepared) await ui.submit(false);
+    ui.advance(190000);
+    if (!prepared) assert.equal(ui.get('account-retry').textContent,'Refresh access check');
+    await ui.submit(true);
+    assert.equal(ui.calls.length,Number(prepared));
+    assert.equal(ui.ceremonies.length,0);
+    assert.match(ui.get('account-status').textContent,/No request submitted/);
+    assert.equal(ui.location.reloads,0);
+    assert.equal(ui.get('request-label').value,'Guest fixture');
+    ui.clickRetry();
+    assert.deepEqual(ui.redirects,['/signup?refresh=1']);
+  }
+});
+
+test('expired, hidden and canceled prompts never manufacture a receipt',async()=>{
+  let complete;
+  const ui = guestPage(()=>assert.fail('late credential'),()=>new Promise(resolve=>{complete=resolve;}));
+  ui.document.hidden=true;
+  await ui.submit(true);
+  ui.foreground();
+  assert.deepEqual(ui.ceremonies,[]);
+  await ui.submit(true);
+  ui.advance(201001);
+  complete({toJSON:()=>({})});
+  await ui.flush();
+  assert.equal(ui.calls.length,1);
+  assert.equal(ui.location.reloads,0);
+  assert.equal(ui.get('request-receipt').hidden,true);
+  const canceled = guestPage(()=>assert.fail('canceled'),()=>{throw new DOMException('Canceled','NotAllowedError');});
+  await canceled.submit(true);
+  assert.equal(canceled.calls.length,1);
+  assert.equal(canceled.get('request-receipt').hidden,true);
+  assert.match(canceled.get('account-status').textContent,/No request submitted/);
+});
+
+test('a missing submission response is unconfirmed, and expired admission requires explicit re-entry', async()=>{
+  for (const response of [
+    ()=>{throw new TypeError('offline');},
+    ()=>Response.json({status:'pending',requestId:'not an id'},{status:201}),
+    ()=>Response.json({status:'pending',requestId:receiptId}),
+    ()=>new Response(null,{status:401}),
+  ]) {
+    const ui = guestPage(response);
+    await ui.submit(true);
+    assert.equal(ui.get('request-receipt').hidden,true);
+    assert.equal(ui.get('account-form').hidden,false);
+    assert.equal(ui.get('request-id').value,'');
+    assert.equal(ui.location.reloads,0);
+    assert.match(ui.get('account-status').textContent,/unconfirmed|No receipt/i);
+  }
+});
+
+test('only a verified pending guest may retrieve an existing receipt without a redirect',async()=>{
+  for (const [code,id,owner,expected] of [
+    ['pending_review',receiptId,false,true],['pending_review','malformed',false,false],
+    ['pending_review',receiptId,true,false],['renewal_requested',receiptId,false,false],
+    [undefined,receiptId,false,false]
+  ]) {
+    const ui = await prepare('login',path => path.endsWith('/options') ? options('login') :
+      Response.json({code,requestId:id},{status:403}));
+    if (owner) ui.document.body.dataset.owner='true';
+    await ui.submit(true);
+    assert.equal(ui.get('request-receipt').hidden,!expected);
+    assert.equal(ui.get('request-id').value,expected?receiptId:'');
+    assert.deepEqual(ui.redirects,[]);
+    assert.equal(ui.ceremonies.length,1);
+  }
 });

@@ -71,16 +71,16 @@ def render_variant(*, owner):
                      'login', recovery)]
     else:
         accounts = [
-            ('signup', 'Request access', 'Create a passkey and submit your request to the lab owner for review.',
-             'register', '<a href="/login">Sign in with an approved passkey</a>'),
-            ('login', 'Sign in', 'Sign in with your approved passkey. The dashboard locks after five minutes of inactivity.',
+            ('signup', 'Request access', 'Choose a label, accept the terms and select Create passkey. Confirm on your device to submit your request.',
+             'register', '<a href="/login">Sign in or recover a request ID</a>'),
+            ('login', 'Sign in', 'Use your passkey to sign in or recover a pending request ID. The dashboard locks after five minutes of inactivity.',
              'login', recovery + '<a href="/signup">Request access</a>')]
     for route, title, description, action, links in accounts:
         registration = action == 'register'
         fields = (ROOT / 'signup-fields.html').read_text() if registration else ''
-        result = (ROOT / 'signup-result.html').read_text() if registration else ''
+        result = (ROOT / 'signup-result.html').read_text() if not owner else ''
         account = dict(ACCOUNT_TITLE=title, ACCOUNT_DESCRIPTION=description, ACTION=action,
-                       ACCOUNT_SUBMIT='Continue' if registration else 'Use passkey',
+                       ACCOUNT_SUBMIT='Create passkey' if registration else 'Use passkey',
                        ACCOUNT_FIELDS=fields, ACCOUNT_RESULT=result, ACCOUNT_LINKS=links)
         write(account_template, route + '.html', title, description, account, route)
     for template, title in [('dashboard', 'Dashboard'), ('review', 'Access requests')]:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="description" content="Create a passkey and submit your request to the lab owner for review.">
+  <meta name="description" content="Choose a label, accept the terms and select Create passkey. Confirm on your device to submit your request.">
   <title>Request access · Cyber Lab</title>
   <link rel="icon" href="/assets/lab-mark.png" type="image/png">
   <link rel="stylesheet" href="/assets/portfolio-tokens.css">
@@ -46,13 +46,13 @@
   <section class="glass-surface glass-surface--strong account-panel" aria-labelledby="account-heading">
     <div id="account-intro">
       <h1 class="page-title" id="account-heading">Request access</h1>
-      <p class="page-description">Create a passkey and submit your request to the lab owner for review.</p>
+      <p class="page-description">Choose a label, accept the terms and select Create passkey. Confirm on your device to submit your request.</p>
       <p class="account-hint account-monitoring">Cloudflare checks your browser when this page opens. The lab logs access decisions and connection details for security. <a href="/access-notice" target="_blank" rel="noopener noreferrer">Read the Access Notice</a>.</p>
     </div>
     <form id="account-form" class="account-form" data-action="register" method="post" autocomplete="off">
       <fieldset id="request-fields" class="account-fields">
   <legend class="account-legend">Access request</legend>
-  <p class="account-hint" id="request-handoff">After creating your passkey, save the request ID and send it privately to the owner through your established contact channel. Pending requests expire after 14 days. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
+  <p class="account-hint" id="request-handoff">Wait for a request ID before leaving this tab. Only a receipt confirms submission. Pending requests expire after 14 days. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
   <label for="request-label">Request label</label>
   <p class="account-hint" id="request-label-hint">Choose an alias the owner will recognize. Use 2–64 characters and start with a letter or number. You may also use spaces, periods, underscores, apostrophes and hyphens.</p>
   <input type="text" id="request-label" name="label" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" required aria-describedby="request-label-hint request-label-feedback">
@@ -63,21 +63,21 @@
       <div id="account-widget"></div>
       <p class="account-feedback" id="account-status" role="status">Cloudflare is checking your browser…</p>
       <div class="portal-actions">
-        <button type="submit" id="account-submit" class="glass-button glass-button--primary hover-base-1 hover-base-1--solid" disabled>Continue</button>
+        <button type="submit" id="account-submit" class="glass-button glass-button--primary hover-base-1 hover-base-1--solid" disabled>Create passkey</button>
         <button type="button" id="account-retry" class="glass-button glass-button--secondary hover-base-1" hidden>Restart browser check</button>
       </div>
       <noscript><p>Enable JavaScript to complete the browser check and use a passkey.</p></noscript>
     </form>
     <section id="request-receipt" class="account-receipt" aria-labelledby="receipt-title" hidden>
   <h1 class="page-title" id="receipt-title" tabindex="-1">Pending owner review</h1>
-  <p>Save your request ID and share it privately with the lab owner. Pending requests expire after 14 days. The owner sets when you can sign in and how many sessions you can start. Only one session can be open at a time. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
+  <p>The lab received your request. Share this ID privately with the owner. Access still requires approval. To recover this ID while the request is pending, use the same passkey on the sign-in page. <a href="/security#account-recovery" target="_blank" rel="noopener noreferrer">Get private account help</a>.</p>
   <label for="request-id">Request ID</label>
   <textarea id="request-id" class="account-id" rows="2" autocomplete="off" readonly spellcheck="false"></textarea>
   <button type="button" class="glass-button glass-button--secondary hover-base-1" id="copy-request">Copy request ID</button>
   <p class="account-feedback" id="copy-feedback" role="status"></p>
 </section>
 
-    <nav class="lab-source-links account-links" aria-label="Account help"><a href="/login">Sign in with an approved passkey</a><a href="/privacy">Privacy policy</a></nav>
+    <nav class="lab-source-links account-links" aria-label="Account help"><a href="/login">Sign in or recover a request ID</a><a href="/privacy">Privacy policy</a></nav>
   </section>
 </div>
 </main>
