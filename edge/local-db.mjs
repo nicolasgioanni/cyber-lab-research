@@ -8,7 +8,14 @@ export class Database {
       bind: (...args) => statement(args),
       first: async () => this.engine.prepare(sql).get(...values) ?? null,
       all: async () => ({results:this.engine.prepare(sql).all(...values)}),
-      run: async () => ({meta:{changes:this.engine.prepare(sql).run(...values).changes}}),
+      run: async () => {
+        const statement = this.engine.prepare(sql);
+        if (statement.columns().length) {
+          const results = statement.all(...values);
+          return {results,meta:{changes:/\bRETURNING\b/i.test(sql) ? results.length : 0}};
+        }
+        return {meta:{changes:statement.run(...values).changes}};
+      },
     });
     return statement();
   }

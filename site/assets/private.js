@@ -121,7 +121,7 @@
     document.body.className = page.body.className;
     document.title = page.title;
     mounted = true;
-    document.getElementById('account-logout')?.addEventListener('click', signOut);
+    window.labBrowserSession.bindSignOut(closeDocument);
     document.dispatchEvent(new Event('lab:admitted'));
     window.dispatchEvent(new Event('lab-private-ready'));
   }
@@ -177,6 +177,8 @@
       checkAtDeadline();
       return;
     }
+    // Leaving the workspace or signing out must never renew the idle deadline.
+    if (event.target?.closest?.('a[href="/"], #account-logout, [data-sign-out]')) return;
     // The report contains no key values, pointer locations or event types.
     // Send only on an actual input. A timer or a refreshed tab cannot extend access.
     const started = startTime();
@@ -217,7 +219,9 @@
       channel = new BroadcastChannel('lab-account-session');
       channel.addEventListener('message', event => {
         // Other tabs can request a check; only the server may authorize the current document.
-        if (event.data === 'signed-out') resumed();
+        if (closed) return;
+        if (event.data === 'signed-out' || event.data === 'signed-in') checkAtDeadline();
+        if (event.data === 'sign-out-unconfirmed') window.labBrowserSession.warnSignOut(closeDocument);
         if (event.data === 'activity-confirmed' && mounted && remaining() < 60000) verify();
       });
     } catch {
@@ -226,23 +230,4 @@
   }
   if (document.hidden) conceal();
   else verify();
-
-  async function signOut(event) {
-    const signout = event.currentTarget;
-    signout.disabled = true;
-    try {
-      const result = await window.labBrowserSession.fetch('/api/accounts/logout', {method: 'POST', signal: AbortSignal.timeout(20000),
-        headers: {'Content-Type': 'application/json'}, body: '{}'});
-      if (result.status !== 204 && result.status !== 401) throw Error();
-      if (closed) return;
-      channel?.postMessage('signed-out');
-      signIn();
-    } catch {
-      if (closed) return;
-      document.getElementById('logout-status').textContent = 'Sign-out could not be confirmed. Check your connection and try again.';
-      signout.disabled = false;
-      signout.focus();
-      verify();
-    }
-  }
 })();

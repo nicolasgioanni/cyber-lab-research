@@ -104,11 +104,19 @@ async function signIn(h, auth, handle, count, flags) {
   return h.post('login/verify',{credential:auth.login(start.body,handle,count,flags,h.env.testOrigin)},start.cookie);
 }
 
+function approveGuest(db,id,{mode='immediate',starts=0,activate=null,duration=86400,
+    deadline=starts+duration,uses=1}={}) {
+  db.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  db.prepare(`INSERT INTO guest_grants(account_id,grant_id,approved_at,mode,starts_at,activate_by,
+    duration_seconds,expires_at,max_uses) VALUES (?,?,unixepoch(),?,unixepoch()+?,unixepoch()+?,?,unixepoch()+?,?)`)
+    .run(id,randomUUID(),mode,starts,activate,duration,deadline,uses);
+}
+
 test('verified registration is pending; only an approved passkey can open a session, revocation is immediate',async () => {
   const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
   assert.equal((await h.binding('')),null);
   assert.equal((await signIn(h,auth,handle)).status,403);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  approveGuest(h.db.engine,id);
   const wrongKey = authenticator(), start = await h.start('login');
   const bogus = wrongKey.login(start.body,handle);
   const right = auth.login(start.body,handle);
@@ -276,7 +284,7 @@ test('a concurrent sign-in that loses a counter race preserves the other active 
 
 test('only the key submitted before the passkey ceremony can bind a session; older and malformed ceremonies fail closed',async () => {
   const h = harness(), auth = authenticator(), {id,handle} = await makeAccount(h,auth);
-  h.db.engine.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  approveGuest(h.db.engine,id);
   for (const publicKey of [null,'',h.browser.keyId,Buffer.alloc(65).toString('base64')]) {
     assert.equal((await h.start('login',{publicKey})).status,400);
   }
@@ -299,7 +307,8 @@ test('only the key submitted before the passkey ceremony can bind a session; old
 test('a different approved account signing in cannot revoke a session via its cookie',async () => {
   const h = harness(), left = authenticator(), right = authenticator();
   const a = await makeAccount(h,left), b = await makeAccount(h,right);
-  h.db.engine.prepare("UPDATE account_requests SET status='active'").run();
+  approveGuest(h.db.engine,a.id);
+  approveGuest(h.db.engine,b.id);
   const first = await signIn(h,left,a.handle,0), challenge = await h.start('login');
   const second = await h.post('login/verify',{credential:right.login(challenge.body,b.handle,0)},challenge.cookie + '; ' + first.cookie);
   assert.equal(second.status,200);
@@ -343,9 +352,9 @@ test('bound sessions use original sign-in until activity and passive challenges 
 test('one guest approval survives failure, admits a single session, then permits a fresh review',async () => {
   const h=harness(), auth=authenticator(), {id,handle}=await makeAccount(h,auth);
   const sql=h.db.engine;
-  const approve = () => sql.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  const approve = () => approveGuest(sql,id);
   const status = () => sql.prepare("SELECT status FROM account_requests WHERE id=?").get(id).status;
-  const tickets = () => sql.prepare('SELECT COUNT(*) n FROM guest_session_tickets').get().n;
+  const tickets = () => sql.prepare('SELECT COUNT(*) n FROM guest_grants WHERE used<max_uses').get().n;
   approve();
   assert.equal((await signIn(h,auth,handle,0,1)).status,403);
   assert.equal(tickets(),1);
@@ -389,7 +398,7 @@ test('historical active guests, unbound sessions and stale policy challenges req
   db.exec('DELETE FROM guest_session_tickets');
   db.exec(schema);
   assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
-  db.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(id);
+  approveGuest(db,id);
   const start=await h.start('login');
   const stale=await h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie,'changed');
   assert.equal(stale.status,409);
@@ -495,7 +504,8 @@ test('public and owner hosts reject each other’s sign-ins and issued sessions 
   const h=harness(), owner=authenticator(), guest=authenticator();
   const a=await makeAccount(h,owner), b=await makeAccount(h,guest);
   const db=h.db.engine, env=h.env;
-  db.exec("UPDATE account_requests SET status='active'");
+  approveGuest(db,a.id);
+  approveGuest(db,b.id);
   db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(a.id);
   db.prepare("INSERT INTO owner_devices(slot,fingerprint) VALUES('mac',?),('iphone',?)")
     .run('a'.repeat(64),'b'.repeat(64));
@@ -510,7 +520,7 @@ test('public and owner hosts reject each other’s sign-ins and issued sessions 
   db.exec("UPDATE owner_device_policy SET mode='enforced'");
   assert.equal((await h.post('login/verify',{credential:owner.login(late.body,a.handle,0,5,ownerOrigin)},late.cookie)).status,403);
   assert.equal((await signIn(h,guest,b.handle,0)).status,403);
-  assert.equal(db.prepare('SELECT count(*) n FROM guest_session_tickets').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM guest_grants WHERE used<max_uses').get().n,1);
   const session=await signIn(h,owner,a.handle,0);
   assert.equal(session.status,200);
   assert.equal((await h.binding(session.cookie)).id,a.id);
@@ -630,8 +640,9 @@ test('grant and session cleanup follows assignment, transfer and removal of the 
   const h=harness(), left=authenticator(), right=authenticator();
   const a=await makeAccount(h,left), b=await makeAccount(h,right);
   const db=h.db.engine;
-  db.exec("UPDATE account_requests SET status='active'");
-  const tickets=()=>db.prepare('SELECT account_id FROM guest_session_tickets').all().map(r=>r.account_id);
+  approveGuest(db,a.id);
+  approveGuest(db,b.id);
+  const tickets=()=>db.prepare('SELECT account_id FROM guest_grants WHERE used<max_uses').all().map(r=>r.account_id);
   assert.equal(tickets().length,2);
   db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(a.id);
   assert.deepEqual(tickets(),[b.id]);
@@ -686,4 +697,263 @@ test('device verification must be recent, never in the future, and from the curr
   db.exec('DELETE FROM account_owner');
   assert.equal(seen(),0);
   assert.equal(db.prepare('SELECT count(*) n FROM owner_devices').get().n,2);
+});
+
+function clockedGuest(t) {
+  let clock=Math.floor(Date.now()/1000);
+  t.mock.method(Date,'now',()=>clock*1000);
+  const h=harness(), db=h.db.engine, auth=authenticator();
+  db.function('unixepoch',()=>clock);
+  const grant = () => db.prepare('SELECT * FROM guest_grants').get();
+  const events = () => db.prepare('SELECT event FROM guest_session_events ORDER BY id').all().map(row=>row.event);
+  return {h,db,auth,grant,events,now:clock,advance:seconds=>{clock+=seconds;}};
+}
+
+async function signOut(h,session) {
+  const proof=await (await h.challenge(session.cookie)).json();
+  const result=await h.post('logout',{},session.cookie,revision,
+    h.browser.headers(proof.nonce,'POST','/api/accounts/logout','{}'));
+  assert.equal(result.status,204);
+  assert.equal(await h.binding(session.cookie),null);
+}
+
+test('guest caps survive racing sign-ins, session reuse, idle expiry and logout',async t=>{
+  const {h,db,auth,grant,events,advance}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{uses:3});
+  const browsers=[h.browser,browserKey()];
+  const attempts=await Promise.all(browsers.map(browser=>h.start('login',{publicKey:browser.publicKey})));
+  const completed=await Promise.all(attempts.map(start=>h.post('login/verify',
+    {credential:auth.login(start.body,handle,0)},start.cookie)));
+  assert.deepEqual(completed.map(item=>item.status).sort(),[200,403]);
+  const winner=completed.findIndex(item=>item.status===200);
+  const first=completed[winner];
+  assert.equal((await h.binding(first.cookie)).keyId,browsers[winner].keyId);
+  assert.equal((await h.challenge(first.cookie)).status,200);
+  assert.equal(grant().used,1);
+  assert.equal((await signIn(h,auth,handle,0)).status,403);
+  assert.ok(await h.binding(first.cookie));
+  assert.equal(grant().used,1);
+  advance(300);
+  assert.equal(await h.binding(first.cookie),null);
+  assert.equal((await signIn(h,auth,handle,0,1)).status,403);
+  assert.equal(grant().used,1);
+  const second=await signIn(h,auth,handle,0);
+  assert.equal(second.status,200);
+  await signOut(h,second);
+  assert.equal(grant().used,2);
+  const third=await signIn(h,auth,handle,0);
+  assert.equal(third.status,200);
+  assert.equal(grant().used,3);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,undefined);
+  assert.ok(await h.binding(third.cookie));
+  await signOut(h,third);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+  assert.equal(grant(),undefined);
+  assert.deepEqual(events(),['sign_in','sign_in','sign_out','sign_in','sign_out','idle_expiry']);
+  advance(604800);
+  await pruneAccounts(h.db);
+  assert.deepEqual(events(),[]);
+});
+
+test('same-second approvals, replacements, sign-ins and session ends invalidate earlier prompts only for that guest',async t=>{
+  const {h,db,auth,grant}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  const other=authenticator(), independent=await makeAccount(h,other);
+  approveGuest(db,independent.id);
+  const prompt=()=>h.start('login');
+  const finish=start=>h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie);
+  const another=await prompt(), before=await prompt();
+  approveGuest(db,id,{uses:3});
+  assert.equal((await finish(before)).status,403);
+  const replacing=await prompt();
+  db.prepare('DELETE FROM guest_grants WHERE account_id=?').run(id);
+  approveGuest(db,id,{uses:3});
+  assert.equal((await finish(replacing)).status,403);
+  const earlier=await prompt(), first=await signIn(h,auth,handle,0), during=await prompt();
+  await signOut(h,first);
+  assert.equal((await finish(earlier)).status,403);
+  assert.equal((await finish(during)).status,403);
+  const second=await signIn(h,auth,handle,0);
+  assert.equal(second.status,200);
+  const ending=await prompt();
+  db.prepare('DELETE FROM account_sessions WHERE account_id=?').run(id);
+  assert.equal((await finish(ending)).status,403);
+  assert.equal((await finish(ending)).status,403);
+  assert.equal(db.prepare('SELECT used FROM guest_grants WHERE account_id=?').get(id).used,2);
+  const last=await signIn(h,auth,handle,0);
+  const spent=await prompt();
+  await signOut(h,last);
+  assert.equal((await finish(spent)).body.code,undefined);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+  assert.equal(grant().account_id,independent.id);
+  assert.equal((await h.post('login/verify',
+    {credential:other.login(another.body,independent.handle,0)},another.cookie)).status,200);
+});
+
+test('a prompt issued while signed in cannot start another session after idle expiry, even after cleanup',async t=>{
+  const {h,db,auth,grant,advance}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{uses:2});
+  assert.equal((await signIn(h,auth,handle,0)).status,200);
+  advance(150);
+  const prompts=[await h.start('login'),await h.start('login')];
+  const finish=start=>h.post('login/verify',{credential:auth.login(start.body,handle,0)},start.cookie);
+  advance(150);
+  assert.equal((await finish(prompts[0])).status,403);
+  const fresh=await h.start('login');
+  db.exec('DELETE FROM account_sessions');
+  assert.equal((await finish(prompts[1])).status,403);
+  assert.equal(grant().used,1);
+  assert.equal((await finish(fresh)).status,200);
+});
+
+test('scheduled guests cannot start early or extend a grant by logging in near expiry',async t=>{
+  const {h,db,auth,now,grant,events,advance}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{mode:'scheduled',starts:60,duration:120,uses:2});
+  const login=()=>signIn(h,auth,handle,0);
+  assert.equal((await login()).status,403);
+  assert.equal(grant().used,0);
+  advance(60);
+  const first=await login();
+  await signOut(h,first);
+  advance(119);
+  const last=await login();
+  assert.equal(last.status,200);
+  assert.equal(db.prepare('SELECT expires_at FROM account_sessions').get().expires_at,now+180);
+  advance(1);
+  assert.equal(await h.binding(last.cookie),null);
+  assert.equal((await login()).body.code,'renewal_requested');
+  assert.deepEqual(events(),['sign_in','sign_out','sign_in','grant_expiry']);
+});
+
+test('first-use activation occurs only on a committed login, with a fixed deadline and no sliding renewal',async t=>{
+  const {h,db,auth,now,advance,grant}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{mode:'first',starts:null,activate:300,duration:120,deadline:604800,uses:3});
+  const login=()=>signIn(h,auth,handle,0);
+  assert.equal((await signIn(h,auth,handle,0,1)).status,403);
+  assert.equal(grant().starts_at,null);
+  db.exec("CREATE TRIGGER fail_key BEFORE INSERT ON account_session_keys BEGIN SELECT RAISE(ABORT,'test rollback'); END;");
+  assert.equal((await login()).status,503);
+  db.exec('DROP TRIGGER fail_key');
+  assert.equal(grant().used,0);
+  assert.equal(grant().starts_at,null);
+  advance(240);
+  const first=await login();
+  assert.equal(first.status,200);
+  assert.equal(grant().starts_at,now+240);
+  assert.equal(grant().expires_at,now+360);
+  await signOut(h,first);
+  advance(100); // Activation deadline passed. An activated grant remains usable.
+  const next=await login();
+  assert.equal(next.status,200);
+  assert.equal(grant().expires_at,now+360);
+  advance(20);
+  assert.equal(await h.binding(next.cookie),null);
+  assert.equal((await login()).body.code,'renewal_requested');
+});
+
+test('missed activation requests a new review and the seven-day ceiling includes waiting time',async t=>{
+  const {h,db,auth,now,advance,grant}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{mode:'first',starts:null,activate:60,duration:3600,deadline:604800,uses:20});
+  const login=()=>signIn(h,auth,handle,0);
+  advance(60);
+  assert.equal((await login()).body.code,'renewal_requested');
+  assert.equal(grant(),undefined);
+  approveGuest(db,id,{mode:'first',starts:null,activate:604790,duration:604800,deadline:604800,uses:20});
+  for(const value of ['max_uses=21','max_uses=0','duration_seconds=604801','expires_at=expires_at+1']) {
+    assert.throws(()=>db.exec('UPDATE guest_grants SET '+value),/CHECK/);
+  }
+  advance(604740);
+  const late=await login();
+  assert.equal(late.status,200);
+  assert.equal(grant().expires_at,now+60+604800);
+  advance(60);
+  assert.equal(await h.binding(late.cookie),null);
+  assert.equal((await login()).body.code,'renewal_requested');
+});
+
+test('legacy migration preserves only recent unused tickets confirmed by owner receipts, exactly once',async t=>{
+  const {h,db,auth,now,advance,grant}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  // Recreate the old ticket inventory before the first policy initialization.
+  db.exec('DROP TRIGGER prevent_legacy_guest_tickets; DELETE FROM guest_login_policy;');
+  const seed=(key,at,ticket,receipt)=>{
+    db.prepare("UPDATE account_requests SET status='active' WHERE id=?").run(key);
+    db.prepare('UPDATE account_requests SET decided_at=? WHERE id=?').run(at,key);
+    if (ticket) db.prepare('INSERT INTO guest_session_tickets VALUES(?)').run(key);
+    if (receipt) db.prepare("INSERT INTO account_review_log VALUES(?,?,'owner',?,'approve')").run(randomUUID(),at,key);
+  };
+  seed(id,now-123,true,true);
+  seed((await makeAccount(h,authenticator())).id,now-604800,true,true);
+  seed((await makeAccount(h,authenticator())).id,now-123,true,false);
+  seed((await makeAccount(h,authenticator())).id,now-123,false,true);
+  seed((await makeAccount(h,authenticator())).id,now+1,true,true);
+  db.exec(schema);
+  assert.equal(db.prepare('SELECT count(*) n FROM guest_grants').get().n,1);
+  assert.equal(grant().account_id,id);
+  assert.equal(grant().max_uses,1);
+  assert.equal(grant().expires_at,now-123+604800);
+  assert.equal(db.prepare('SELECT count(*) n FROM guest_session_tickets').get().n,0);
+  const first=await signIn(h,auth,handle,0);
+  assert.equal(first.status,200);
+  db.prepare('INSERT INTO guest_session_tickets VALUES(?)').run(id);
+  db.exec(schema);
+  assert.equal(db.prepare('SELECT count(*) n FROM guest_session_tickets').get().n,0);
+  assert.equal(grant().used,1);
+  advance(300);
+  assert.equal((await signIn(h,auth,handle,0)).body.code,'renewal_requested');
+});
+
+test('rollback switch blocks all new guest sign-ins across schema restarts without touching owner access',async t=>{
+  const {h,db,auth,grant}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  const owner=authenticator(), admin=await makeAccount(h,owner);
+  db.prepare('INSERT INTO account_owner(account_id,singleton) VALUES(?,1)').run(admin.id);
+  approveGuest(db,id,{uses:2});
+  const login=()=>signIn(h,auth,handle,0);
+  db.exec('UPDATE guest_login_policy SET enabled=0');
+  db.exec(schema);
+  assert.equal((await login()).status,403);
+  assert.equal(grant().used,0);
+  assert.equal((await signIn(h,owner,admin.handle,0)).status,200);
+  db.exec('UPDATE guest_login_policy SET enabled=1');
+  const first=await login();
+  assert.equal(first.status,200);
+  db.prepare("UPDATE account_requests SET status='revoked' WHERE id=?").run(id);
+  assert.equal(await h.binding(first.cookie),null);
+  assert.equal(grant(),undefined);
+  db.exec('UPDATE guest_login_policy SET enabled=0');
+  db.exec(schema);
+  db.exec('UPDATE guest_login_policy SET enabled=1');
+  assert.equal((await login()).status,403);
+});
+
+test('the twentieth sign-in works until the one-hour ceiling and deleting history does not restore uses',async t=>{
+  const {h,db,auth,advance,grant,now,events}=clockedGuest(t);
+  const {id,handle}=await makeAccount(h,auth);
+  approveGuest(db,id,{uses:20,duration:604800});
+  const login=()=>signIn(h,auth,handle,0);
+  for (let n=1;n<20;n++) {
+    const session=await login();
+    assert.equal(session.status,200);
+    assert.equal(grant().used,n);
+    await signOut(h,session);
+  }
+  db.exec('DELETE FROM guest_session_events');
+  const last=await login();
+  assert.equal(last.status,200);
+  assert.equal(grant().used,20);
+  const binding=await h.binding(last.cookie);
+  db.prepare('INSERT INTO account_session_activity VALUES(?,?)').run(binding.sessionDigest,now+3599);
+  advance(3599);
+  assert.ok(await h.binding(last.cookie));
+  assert.equal((await login()).status,403);
+  advance(1);
+  assert.equal(await h.binding(last.cookie),null);
+  assert.equal((await login()).body.code,'renewal_requested');
+  assert.deepEqual(events(),['sign_in','session_expiry']);
 });

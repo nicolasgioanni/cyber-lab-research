@@ -118,6 +118,7 @@ async function botCheck(request, env, token, kind, fetcher) {
 export function pruneAccounts(db, now = seconds()) {
   return db.batch([
     db.prepare('DELETE FROM account_decisions WHERE at <= ?').bind(now - 30 * 86400),
+    db.prepare('DELETE FROM guest_session_events WHERE at <= ?').bind(now - 7 * 86400),
     db.prepare('DELETE FROM account_challenges WHERE expires_at <= ?').bind(now),
     db.prepare('DELETE FROM account_sessions WHERE expires_at <= ?').bind(now),
     db.prepare("DELETE FROM account_requests WHERE status='pending' AND expires_at <= ?").bind(now),
@@ -268,10 +269,21 @@ async function confirmPreflight(db, row, account, newCounter, signals) {
   if (results.some(r=>!r.meta.changes)) reject(403, 'Sign-in unavailable.');
 }
 
+// Evaluate against the current grant inside the write transaction, even for
+// requests to renew. A session that expired since options were issued also
+// requires a fresh attempt, whether or not the old session has been pruned.
+const FRESH_GUEST_ATTEMPT = `EXISTS(SELECT 1 FROM guest_login_attempts a
+  JOIN guest_login_cutoffs b ON b.grant_id=g.grant_id
+  WHERE a.challenge=c.challenge AND a.seq>b.after_seq AND a.issued_at>=b.ended_at
+    AND NOT EXISTS(SELECT 1 FROM guest_session_deadlines d
+      JOIN account_session_revision v ON v.session_digest=d.digest
+      WHERE d.account_id=g.account_id AND d.valid_until>a.issued_at))`;
+
 async function login(request, db, row, credential, revision, portal) {
   if (!revision || row.policy_revision !== revision) reject(409, 'Review the current terms and try again.');
   const account = await db.prepare(
     `SELECT id,credential_id,user_handle,public_key,counter,
+       (SELECT grant_id FROM guest_grants WHERE account_id=r.id) AS grant_id,
        EXISTS(SELECT 1 FROM account_owner WHERE account_id=r.id) AS owner
      FROM account_requests r WHERE credential_id=? AND status='active'`
   ).bind(credential.id).first();
@@ -296,15 +308,20 @@ async function login(request, db, row, credential, revision, portal) {
       JOIN account_login_context ctx ON ctx.challenge=c.challenge
       JOIN owner_device_policy p ON p.singleton=1
       LEFT JOIN account_owner o ON o.account_id=r.id
+      LEFT JOIN guest_grants g ON g.account_id=r.id
       WHERE r.id=? AND r.status='active' AND r.counter=? AND c.policy_revision=?
       AND (o.account_id IS NOT NULL)=?
-      AND ((?=0 AND ((o.account_id IS NULL AND EXISTS(SELECT 1 FROM guest_session_tickets WHERE account_id=r.id))
+      AND ((?=0 AND ((o.account_id IS NULL AND g.grant_id=? AND ${FRESH_GUEST_ATTEMPT}
+        AND EXISTS(SELECT 1 FROM guest_login_policy WHERE enabled=1)
+        AND g.used<g.max_uses AND g.expires_at>unixepoch() AND g.approved_at<=unixepoch()
+        AND (g.starts_at<=unixepoch() OR (g.starts_at IS NULL AND g.activate_by>unixepoch()))
+        AND NOT EXISTS(SELECT 1 FROM active_browser_sessions WHERE account_id=r.id))
         OR (o.account_id IS NOT NULL AND p.mode='staged')))
         OR (?=1 AND o.account_id IS NOT NULL AND p.mode='enforced'
           AND ctx.fingerprint=? AND ctx.network=? AND EXISTS(
             SELECT 1 FROM owner_devices d WHERE d.fingerprint=ctx.fingerprint)))`)
       .bind(digest,SESSION_AGE,row.challenge,account.id,account.counter,revision,account.owner,
-        Number(!!portal),Number(!!portal),fingerprint,network),
+        Number(!!portal),account.grant_id,Number(!!portal),fingerprint,network),
     db.prepare('INSERT INTO account_session_revision(session_digest,policy_revision)' +
       ' SELECT digest,? FROM account_sessions WHERE digest=?').bind(revision,digest),
     db.prepare(`INSERT INTO owner_session_context(session_digest,fingerprint,network)
@@ -313,8 +330,6 @@ async function login(request, db, row, credential, revision, portal) {
       JOIN account_login_context ctx ON ctx.challenge=?
       JOIN owner_devices d ON d.fingerprint=ctx.fingerprint
       WHERE s.digest=? AND ctx.fingerprint=? AND ctx.network=?`).bind(row.challenge,digest,fingerprint,network),
-    db.prepare(`DELETE FROM guest_session_tickets WHERE account_id IN
-      (SELECT account_id FROM account_sessions WHERE digest=?)`).bind(digest),
     db.prepare('INSERT INTO account_session_keys(session_digest,public_key,key_id,challenge_key)' +
       ' SELECT ?,public_key,key_id,? FROM account_login_keys WHERE challenge=?' +
       ' AND EXISTS(SELECT 1 FROM account_sessions WHERE digest=?)')
@@ -339,13 +354,17 @@ async function login(request, db, row, credential, revision, portal) {
         created_at=unixepoch(),expires_at=unixepoch()+?,counter=?,policy_revision=?
         WHERE id=? AND counter=? AND status='active'
         AND NOT EXISTS(SELECT 1 FROM account_owner WHERE account_id=?)
-        AND NOT EXISTS(SELECT 1 FROM guest_session_tickets WHERE account_id=?)
-        AND NOT EXISTS(SELECT 1 FROM active_browser_sessions s JOIN account_session_revision v
-          ON v.session_digest=s.digest WHERE s.account_id=? AND v.policy_revision=?)
+        AND EXISTS(SELECT 1 FROM guest_login_policy WHERE enabled=1)
+        AND (SELECT grant_id FROM guest_grants WHERE account_id=?) IS ?
+        AND NOT EXISTS(SELECT 1 FROM guest_grants WHERE account_id=? AND used<max_uses
+          AND expires_at>unixepoch() AND (starts_at IS NOT NULL OR activate_by>unixepoch()))
+        AND NOT EXISTS(SELECT 1 FROM active_browser_sessions WHERE account_id=?)
         AND EXISTS(SELECT 1 FROM account_login_keys k JOIN account_challenges c ON c.challenge=k.challenge
-          WHERE k.challenge=? AND c.expires_at>unixepoch())
+          LEFT JOIN guest_grants g ON g.account_id=account_requests.id
+          WHERE k.challenge=? AND c.expires_at>unixepoch() AND (g.grant_id IS NULL OR ${FRESH_GUEST_ATTEMPT}))
         AND (SELECT count(*) FROM account_requests WHERE status='pending' AND expires_at>unixepoch())<500`)
-        .bind(REQUEST_AGE,newCounter,revision,account.id,account.counter,account.id,account.id,account.id,revision,row.challenge).run();
+        .bind(REQUEST_AGE,newCounter,revision,account.id,account.counter,account.id,account.id,
+          account.grant_id,account.id,account.id,row.challenge).run();
       if (renewed.meta.changes) return null;
     }
     reject(403, 'Sign-in unavailable.');
@@ -432,8 +451,14 @@ export async function accountApi(request, env, fetcher = fetch, policyRevision, 
     const proof = binding && await consumeSessionProof(request,env.LAB_EVENTS,binding);
     if (!proof) return reply(401,{error:'Confirm this browser session to sign out.'});
     await input(new Request(request.url,{method:'POST',headers:request.headers,body:proof}),4096);
-    const revoked = await env.LAB_EVENTS.prepare('DELETE FROM account_sessions WHERE digest IN' +
-      ' (SELECT digest FROM active_browser_sessions WHERE digest=?)').bind(binding.sessionDigest).run();
+    // Distinguish an explicit logout from an owner ending or replacing
+    // access. The delete trigger records the event in the same transaction.
+    const db = env.LAB_EVENTS;
+    const [,revoked] = await db.batch([
+      db.prepare('UPDATE guest_session_bindings SET signing_out=1 WHERE digest=?').bind(binding.sessionDigest),
+      db.prepare('DELETE FROM account_sessions WHERE digest IN' +
+        ' (SELECT digest FROM active_browser_sessions WHERE digest=?)').bind(binding.sessionDigest),
+    ]);
     if (!revoked.meta.changes) return reply(401,{error:'Sign in to continue.'});
     if (onLogout) {
       // Session revocation has committed. A telemetry outage must not block the browser cookie deletion.
