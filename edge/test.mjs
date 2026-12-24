@@ -1088,7 +1088,9 @@ test('a signed session carries current acceptance across tabs only until the ses
   assert.equal((await call(e,'/api/session/challenge',{method:'POST',cookie:owner.cookie,headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
 });
 
-test('owner monitoring separates lab alerts from examples, grants no guest access or live data while staged',async()=>{
+test('owner monitoring separates lab alerts from examples, grants no guest access or live data while staged',async(t)=>{
+  let portfolioCalls=0;
+  t.mock.method(globalThis,'fetch',async()=>{portfolioCalls++; throw Error('offline fixture');});
   const e=env(),path='/api/review/monitor';
   await call(e,'/verify');
   const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
@@ -1096,10 +1098,13 @@ test('owner monitoring separates lab alerts from examples, grants no guest acces
   assert.equal((await browserCall(e,guest,path)).status,403);
   assert.equal((await browserCall(e,guest,'/api/review/device-check')).status,403);
   assert.equal((await browserCall(e,owner,path+'?query=all')).status,400);
+  assert.equal(portfolioCalls,0);
   const result=await browserCall(e,owner,path);
   assert.equal(result.status,200);
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
+  assert.equal(data.portfolio,null);
+  assert.equal(portfolioCalls,1);
   assert.equal(data.home.source,'synthetic');
   assert.equal(data.home.alerts.length,1);
   assert.ok(data.lab.alerts.some(x=>x.event==='owner_role_changed'));

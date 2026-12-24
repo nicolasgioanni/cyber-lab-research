@@ -220,6 +220,53 @@
     if (summary) row(card,'Last cleanup',time(summary.lastCleanup),summary.cleanupStatus==='stale' ? 'warning' : '');
     return card;
   }
+  function portfolioStatus(portfolio) {
+    const card=panel('Portfolio health');
+    card.classList.add('monitor-portfolio');
+    const columns=element('div',null,'monitor-portfolio-columns');
+    const knownCount=value=>Number.isSafeInteger(value) && value>=0;
+    const count=value=>knownCount(value) ? value.toLocaleString() : 'Unavailable';
+    const checkCount=value=>knownCount(value) ? count(value) : '—';
+    const validTime=value=>Number.isSafeInteger(value) && value>0 && value<=Date.now()/1000 && value<=8640000000000;
+    const freshness=(value,limit)=>!validTime(value) ? 'Unknown' : Date.now()/1000-value>limit ? 'Stale' : 'Current';
+    const status=(value,labels)=>typeof value==='string' && Object.hasOwn(labels,value) ? labels[value] : 'Unknown';
+    const runLink=(container,id,label,key)=>{
+      if (!Number.isSafeInteger(id) || id<=0) return;
+      const link=element('a',label,'monitor-portfolio-link');
+      link.href='https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/'+id;
+      link.dataset.focus=key;
+      container.append(link);
+    };
+    const site=portfolio?.public;
+    const siteFreshness=freshness(site?.at,36*3600);
+    const siteColumn=element('section');
+    siteColumn.append(element('h3','Site checks'));
+    row(siteColumn,'Result',siteFreshness==='Stale' ? 'Hold · stale' : siteFreshness==='Unknown' ? 'Hold · no current report' :
+      status(site?.status,{pass:'Passed',fail:'Failed',unavailable:'Unavailable',pending:'Pending'}),
+      siteFreshness==='Current' && site?.status==='fail' ? 'critical' : '');
+    row(siteColumn,'Checks',[site?.passed,site?.failed,site?.unavailable].some(knownCount) ?
+      checkCount(site?.passed)+' passed · '+checkCount(site?.failed)+' failed · '+checkCount(site?.unavailable)+' unavailable' : 'Unavailable');
+    row(siteColumn,'Freshness',siteFreshness);
+    row(siteColumn,'Checked',validTime(site?.at) ? time(site.at) : 'Unknown');
+    runLink(siteColumn,site?.runId,'View site check run','portfolio-site-run');
+    const mail=portfolio?.postmark;
+    const mailFreshness=freshness(mail?.at,8*86400);
+    const mailColumn=element('section');
+    mailColumn.append(element('h3','DMARC reporting'));
+    row(mailColumn,'Next step',mailFreshness==='Stale' ? 'Hold · stale' : mailFreshness==='Unknown' ? 'Hold · no current report' :
+      status(mail?.status,{unconfigured:'Hold · not configured',unavailable:'Hold · unavailable',
+        insufficient:'Hold · insufficient data',investigate:'Investigate',review:'Review',pending:'Hold · pending'}),
+      mailFreshness==='Current' && mail?.status==='investigate' ? 'critical' :
+        mailFreshness==='Current' && mail?.status==='review' ? 'warning' : '');
+    row(mailColumn,'Clean weeks',knownCount(mail?.cleanWeeks) ? count(mail.cleanWeeks)+' / 2' : 'Unavailable');
+    row(mailColumn,'Policy',status(mail?.policy,{none:'None · monitor only',quarantine:'Quarantine',reject:'Reject',unavailable:'Unavailable'}));
+    row(mailColumn,'Freshness',mailFreshness);
+    row(mailColumn,'Checked',validTime(mail?.at) ? time(mail.at) : 'Unknown');
+    runLink(mailColumn,mail?.runId,'View DMARC report run','portfolio-mail-run');
+    columns.append(siteColumn,mailColumn);
+    card.append(columns);
+    return card;
+  }
   function homeStatus(home,compact=false) {
     const soc=panel('Home SOC',compact && 'Home SOC');
     const example=home.source==='synthetic';
@@ -263,7 +310,7 @@
       case 'Overview': {
         const bottom=element('div',null,'monitor-strip');
         bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
-        target.replaceChildren(alerts(lab,true),graph(summary),activity(summary,true),bottom);
+        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio),graph(summary),activity(summary,true),bottom);
         break;
       }
       case 'Alerts': target.replaceChildren(alerts(lab),deliveryStatus(lab,summary)); break;
