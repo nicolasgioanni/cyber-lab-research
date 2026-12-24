@@ -267,6 +267,50 @@
     card.append(columns);
     return card;
   }
+  function emailSecurityStatus(data) {
+    const card=panel('Email security');
+    card.classList.add('monitor-email');
+    card.append(element('p','Private guard · Read-only','monitor-source'));
+    const now=Math.floor(Date.now()/1000);
+    if (!data || !Number.isSafeInteger(data.asOf) || data.asOf<=0 || data.asOf>now || now-data.asOf>2700) {
+      card.append(element('p','Status unavailable.','monitor-warning'));
+      return card;
+    }
+    const labels={observing:'Observing',blocked:'Blocked',ready:'Ready for review',promoted:'Promoted',
+      rolled_back:'Rolled back',locked:'Locked',error:'Error'};
+    const display=(value,allowed)=>Object.hasOwn(allowed,value) ? allowed[value] : 'Unknown';
+    const count=(value,max)=>Number.isSafeInteger(value) && value>=0 && value<=max ? String(value) : 'Unavailable';
+    const fraction=(value,max)=>{ const result=count(value,max); return result==='Unavailable' ? result : result+' / '+max; };
+    const columns=element('div',null,'monitor-email-columns');
+    const posture=element('section'),evidence=element('section');
+    posture.append(element('h3','Guard posture'));
+    const critical=['locked','error','rolled_back'].includes(data.state) || data.failures>0;
+    if (critical) card.append(element('p','Check email delivery and review recent incidents.','monitor-warning'));
+    row(posture,'State',display(data.state,labels),critical ? 'critical' : data.state==='blocked' ? 'warning' : '');
+    row(posture,'Armed',data.armed===true ? 'Yes' : data.armed===false ? 'No' : 'Unknown');
+    row(posture,'Policy',display(data.policy,{none:'None · monitor only',quarantine:'Quarantine',reject:'Reject',unknown:'Unknown'}));
+    row(posture,'SPF',display(data.spf,{pass:'Pass',fail:'Fail',unknown:'Unknown'}));
+    row(posture,'DKIM',display(data.dkim,{pass:'Pass',fail:'Fail',unknown:'Unknown'}));
+    evidence.append(element('h3','Review evidence'));
+    row(evidence,'Clean weeks',fraction(data.cleanWeeks,2));
+    row(evidence,'Verified paths',fraction(data.verifiedPaths,6));
+    row(evidence,'Confirmed failures',count(data.failures,9999),data.failures>0 ? 'critical' : '');
+    row(evidence,'Rollback ready',data.rollbackReady===true ? 'Yes' : data.rollbackReady===false ? 'No' : 'Unknown');
+    row(evidence,'Next review',Number.isSafeInteger(data.nextReview) && data.nextReview>0 && data.nextReview<=8640000000000 ? time(data.nextReview) : 'Not scheduled');
+    columns.append(posture,evidence); card.append(columns);
+    card.append(element('p','Each week covers verification codes, visitor receipts and owner notifications. A review does not promise promotion.','monitor-note'));
+    if (Array.isArray(data.incidents) && data.incidents.length) {
+      const incidents=disclosure('email-incidents','Recent incidents ('+Math.min(data.incidents.length,5)+')');
+      const kinds={auth_loss:'Authentication loss',delivery_failure:'Delivery failure',operator:'Operator action',rollback:'Rollback'};
+      for (const incident of data.incidents.slice(0,5)) {
+        if (incident && Number.isSafeInteger(incident.at) && incident.at>0 && incident.at<=now && Object.hasOwn(kinds,incident.kind))
+          row(incidents,kinds[incident.kind],time(incident.at));
+      }
+      card.append(incidents);
+    }
+    card.append(element('p','Guard report as of '+time(data.asOf)+'.','monitor-note'));
+    return card;
+  }
   function homeStatus(home,compact=false) {
     const soc=panel('Home SOC',compact && 'Home SOC');
     const example=home.source==='synthetic';
@@ -310,7 +354,7 @@
       case 'Overview': {
         const bottom=element('div',null,'monitor-strip');
         bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
-        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio,view.quickRetryPending),graph(summary),activity(summary,true),bottom);
+        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio,view.quickRetryPending),emailSecurityStatus(snapshot.emailSecurity),graph(summary),activity(summary,true),bottom);
         break;
       }
       case 'Alerts': target.replaceChildren(alerts(lab),deliveryStatus(lab,summary)); break;
