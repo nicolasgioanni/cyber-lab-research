@@ -95,7 +95,7 @@ async function emailSecuritySnapshot(env,mode,now,origin) {
   try {
     return await Promise.race([(async()=>{
       const result=await env.LAB_DMARC_GUARD.fetch('https://guard.internal/v1/status',{
-        method:'GET',redirect:'error',signal:controller.signal});
+        method:'GET',redirect:'manual',signal:controller.signal});
       if (!result.ok || result.redirected || !/^application\/json(?:\s*;|$)/i.test(result.headers.get('content-type') || '') || !result.body) throw Error();
       const reader=result.body.getReader(),chunks=[];
       let size=0;
