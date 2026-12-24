@@ -220,7 +220,7 @@
     if (summary) row(card,'Last cleanup',time(summary.lastCleanup),summary.cleanupStatus==='stale' ? 'warning' : '');
     return card;
   }
-  function portfolioStatus(portfolio) {
+  function portfolioStatus(portfolio,quickRetryPending=false) {
     const card=panel('Portfolio health');
     card.classList.add('monitor-portfolio');
     const columns=element('div',null,'monitor-portfolio-columns');
@@ -241,7 +241,7 @@
     const siteFreshness=freshness(site?.at,36*3600);
     const siteColumn=element('section');
     siteColumn.append(element('h3','Site checks'));
-    row(siteColumn,'Result',siteFreshness==='Stale' ? 'Hold · stale' : siteFreshness==='Unknown' ? 'Hold · no current report' :
+    row(siteColumn,'Result',siteFreshness==='Stale' ? 'Hold · stale' : siteFreshness==='Unknown' ? (quickRetryPending && site===null ? 'Retrying…' : 'Hold · no current report') :
       status(site?.status,{pass:'Passed',fail:'Failed',unavailable:'Unavailable',pending:'Pending'}),
       siteFreshness==='Current' && site?.status==='fail' ? 'critical' : '');
     row(siteColumn,'Checks',[site?.passed,site?.failed,site?.unavailable].some(knownCount) ?
@@ -253,7 +253,7 @@
     const mailFreshness=freshness(mail?.at,8*86400);
     const mailColumn=element('section');
     mailColumn.append(element('h3','DMARC reporting'));
-    row(mailColumn,'Next step',mailFreshness==='Stale' ? 'Hold · stale' : mailFreshness==='Unknown' ? 'Hold · no current report' :
+    row(mailColumn,'Next step',mailFreshness==='Stale' ? 'Hold · stale' : mailFreshness==='Unknown' ? (quickRetryPending && mail===null ? 'Retrying…' : 'Hold · no current report') :
       status(mail?.status,{unconfigured:'Hold · not configured',unavailable:'Hold · unavailable',
         insufficient:'Hold · insufficient data',investigate:'Investigate',review:'Review',pending:'Hold · pending'}),
       mailFreshness==='Current' && mail?.status==='investigate' ? 'critical' :
@@ -310,7 +310,7 @@
       case 'Overview': {
         const bottom=element('div',null,'monitor-strip');
         bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
-        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio),graph(summary),activity(summary,true),bottom);
+        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio,view.quickRetryPending),graph(summary),activity(summary,true),bottom);
         break;
       }
       case 'Alerts': target.replaceChildren(alerts(lab),deliveryStatus(lab,summary)); break;
@@ -353,6 +353,7 @@
     pending=controller;
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]);
     view.root.setAttribute('aria-busy','true');
+    let quickRetry=false;
     try {
       const cached=!manual && view.summary && Date.now()-view.summary.loaded<300000;
       const [snapshot,state,values]=await Promise.all([
@@ -361,6 +362,12 @@
       ]);
       if (controller===pending && !document.hidden) {
         if (!cached) view.summary=values && {...values,loaded:Date.now()};
+        if (!view.portfolioChecked) {
+          view.portfolioChecked=true;
+          const portfolio=snapshot.portfolio;
+          quickRetry=portfolio?.retryable===true && (portfolio.public===null || portfolio.postmark===null);
+        }
+        view.quickRetryPending=quickRetry;
         view.snapshot=snapshot;
         view.state=state;
         view.checked.textContent='Checked '+time(snapshot.asOf);
@@ -379,7 +386,7 @@
       if (controller===pending) {
         pending=null;
         view.root.setAttribute('aria-busy','false');
-        timer=setTimeout(refresh,30000);
+        timer=setTimeout(refresh,quickRetry ? 4000 : 30000);
       }
     }
   }
