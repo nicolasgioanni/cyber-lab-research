@@ -21,6 +21,14 @@ The automatic Cloudflare check and access notice open a minimal Cyber Lab page w
 
 The [Access Notice](https://lab.nicolasmgioanni.dev/access-notice), [Privacy Policy](https://lab.nicolasmgioanni.dev/privacy), [Cookies & Browser Storage](https://lab.nicolasmgioanni.dev/cookies), [Terms & Conditions](https://lab.nicolasmgioanni.dev/terms), [Security & Responsible Disclosure](https://lab.nicolasmgioanni.dev/security), and [AI Disclosure](https://lab.nicolasmgioanni.dev/ai-disclosure) are directly readable. The popup and Access Notice share one text source. A successful acceptance records the displayed policy revision under the lab’s seven-day retention policy.
 
+## Portfolio health
+
+The owner dashboard shows site checks and DMARC reporting in **Overview**. Each column links to the workflow run behind its numbers. Site results become stale after 36 hours. Mail results become stale after eight days. A successful mail check can still say **Hold** when the evidence is incomplete. Two clean weeks mean the reports are ready for review. The dashboard cannot change DNS.
+
+The existing owner monitor reads the [Portfolio health workflow](https://github.com/nicolasgioanni/Smart-Porfolio/actions/workflows/observability.yml) through GitHub's public API. It checks the most recent site run and the most recent Monday or manual mail run independently. Only the upstream repository's `main` branch and the matching run attempt qualify. The server reads the [versioned summary steps](https://github.com/nicolasgioanni/Smart-Porfolio/blob/main/docs/operations/RUNTIME_POSTURE.md#scheduled-health-checks) without a token. It sends no browser session data to GitHub and requires no new bindings.
+
+The edge cache holds the summary for up to ten minutes and briefly caches failed lookups. If the result is missing, check the workflow's newest run for both summary steps. Runs predating the integration have no step data. GitHub outages and rate limits can also leave the panel unavailable. Other dashboard sections continue to work. Use `node --test edge/portfolio-*.test.mjs` for offline checks.
+
 ## Build the site
 
 The page uses the original Smart-Porfolio shell, navigation, policy layout, skill dialog, Space Grotesk type, themes and motion. The vendored CSS modules are annotated with their original filenames and distributed under the accompanying MIT license. The build fingerprints the public presentation assets. [Portfolio source](https://github.com/nicolasgioanni/Smart-Porfolio/tree/de48df2f857656d04f217d4f0e87f816cbfeba4a/src)

@@ -67,7 +67,104 @@ async function ownerMonitor(request,env,ownerArgs) {
   if (request.method==='HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
   const db=env.LAB_EVENTS;
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
-  const [lab,home]=await Promise.all([labAlerts(env),homeSnapshot(env,state.mode,state.now)]);
+  const [lab,home,portfolio]=await Promise.all([labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot()]);
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
-  return reviewJson({asOf:state.now,lab,home});
+  return reviewJson({asOf:state.now,lab,home,portfolio});
+}
+
+// The dashboard consumes only a small, public producer contract. The cache contains
+// the projected result, never GitHub's response or any owner request information.
+const PORTFOLIO_API='https://api.github.com/repos/nicolasgioanni/Smart-Porfolio';
+const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v1/summary';
+const PORTFOLIO_WORKFLOW=466196683, PORTFOLIO_REPO=1285636508;
+
+async function portfolioJson(url,signal) {
+  const res=await fetch(url,{headers:{'Accept':'application/vnd.github+json','User-Agent':'cyber-lab-owner-dashboard',
+    'X-GitHub-Api-Version':'2022-11-28'},redirect:'error',signal});
+  if (!res.ok || !res.headers.get('content-type')?.toLowerCase().startsWith('application/json') || !res.body) throw Error();
+  const reader=res.body.getReader(), chunks=[];
+  let size=0;
+  for (;;) {
+    const {done,value}=await reader.read();
+    if (done) break;
+    size+=value.length;
+    if (size>1048576) { await reader.cancel(); throw Error(); }
+    chunks.push(value);
+  }
+  return JSON.parse(await new Blob(chunks).text());
+}
+
+function portfolioRun(run) {
+  const at=Date.parse(run.created_at)/1000;
+  return Number.isSafeInteger(run.id) && run.id>0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt>0 &&
+    Number.isSafeInteger(at) && at>0 && at<=Math.floor(Date.now()/1000)+300 && run.workflow_id===PORTFOLIO_WORKFLOW &&
+    run.path==='.github/workflows/observability.yml' && run.repository?.id===PORTFOLIO_REPO &&
+    run.repository?.private===false && run.head_repository?.id===PORTFOLIO_REPO &&
+    run.head_branch==='main' && ['schedule','workflow_dispatch'].includes(run.event);
+}
+function portfolioMonday(run) {
+  return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short'}).format(new Date(run.created_at))==='Mon';
+}
+function portfolioResult(run,jobs,kind) {
+  const base={runId:run.id,at:Date.parse(run.created_at)/1000};
+  const pending=run.status!=='completed';
+  const fallback=kind==='public' ? {...base,status:pending?'pending':'unavailable',passed:null,failed:null,unavailable:null} :
+    {...base,status:pending?'pending':'unavailable',policy:'unavailable',cleanWeeks:null};
+  if (pending || !jobs || !Array.isArray(jobs.jobs)) return fallback;
+  const matches=jobs.jobs.filter(job=>job.name===kind);
+  if (matches.length!==1 || !Array.isArray(matches[0].steps)) return fallback;
+  const job=matches[0];
+  const prefix='SOC v1 '+kind+' ';
+  const steps=job.steps.filter(step=>typeof step.name==='string' && step.name.startsWith(prefix));
+  if (steps.length!==1 || job.run_id!==run.id || job.run_attempt!==run.run_attempt ||
+      job.status!=='completed' || !['success','failure'].includes(job.conclusion) ||
+      steps[0].status!=='completed' || steps[0].conclusion!=='success') return fallback;
+  const step=steps[0];
+  if (kind==='public') {
+    const match=/^SOC v1 public (0|[1-9]\d*) (0|[1-9]\d*) (0|[1-9]\d*)$/.exec(step.name);
+    if (!match) return fallback;
+    const [passed,failed,unavailable]=match.slice(1).map(Number);
+    if (![passed,failed,unavailable].every(Number.isSafeInteger) || passed+failed+unavailable!==81) return fallback;
+    const status=failed?'fail':unavailable?'unavailable':'pass';
+    if (job.conclusion!==(status==='pass'?'success':'failure')) return fallback;
+    return {...base,status,passed,failed,unavailable};
+  }
+  const match=/^SOC v1 postmark (none|quarantine|reject|unavailable) (unconfigured|unavailable|insufficient|investigate|review) ([0-2])$/.exec(step.name);
+  if (!match) return fallback;
+  const [,policy,status,weeks]=match;
+  const successful=['review','insufficient'].includes(status);
+  if (job.conclusion!==(successful?'success':'failure') ||
+      (status==='review' && (policy==='unavailable' || weeks!=='2')) ||
+      (status==='insufficient' && (policy==='unavailable' || weeks==='2'))) return fallback;
+  return {...base,status,policy,cleanWeeks:Number(weeks)};
+}
+async function portfolioSnapshot() {
+  const cache=globalThis.caches?.default;
+  try {
+    const cached=await cache?.match(PORTFOLIO_CACHE);
+    if (cached) return await cached.json();
+  } catch { /* cache errors must not affect the dashboard */ }
+  let result=null;
+  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),3000);
+  try {
+    const data=await portfolioJson(PORTFOLIO_API+'/actions/workflows/'+PORTFOLIO_WORKFLOW+'/runs?branch=main&per_page=20',controller.signal);
+    if (!Array.isArray(data.workflow_runs)) throw Error();
+    const candidates=data.workflow_runs.filter(run=>['schedule','workflow_dispatch'].includes(run.event));
+    if (candidates.some(run=>!portfolioRun(run))) throw Error();
+    const runs=candidates.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at) || b.id-a.id);
+    const publicRun=runs[0], postmarkRun=runs.find(run=>run.event==='workflow_dispatch' || portfolioMonday(run));
+    const selected=[...new Map([publicRun,postmarkRun].filter(Boolean).map(run=>[run.id,run])).values()];
+    const jobs=new Map(await Promise.all(selected.filter(run=>run.status==='completed').map(async run=>{
+      const value=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',controller.signal);
+      if (!Array.isArray(value.jobs) || !Number.isSafeInteger(value.total_count) || value.total_count!==value.jobs.length) throw Error();
+      return [run.id,value];
+    })));
+    result={public:publicRun?portfolioResult(publicRun,jobs.get(publicRun.id),'public'):null,
+      postmark:postmarkRun?portfolioResult(postmarkRun,jobs.get(postmarkRun.id),'postmark'):null};
+  } catch { result=null; }
+  finally { clearTimeout(timer); }
+  try {
+    if (cache) await cache.put(PORTFOLIO_CACHE,Response.json(result,{headers:{'Cache-Control':'public, max-age='+(result?'600':'60')}}));
+  } catch { /* cache availability is optional */ }
+  return result;
 }
