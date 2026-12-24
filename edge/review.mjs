@@ -12,9 +12,28 @@ function reviewJson(data, status = 200) {
   return response(JSON.stringify(data),status,{'Content-Type':'application/json; charset=utf-8','Vary':'Cookie'});
 }
 async function securitySummary(db,ownerArgs) {
-  // Legacy account_denied rows did not distinguish the reason. Only the final
-  // login verification path belongs in the rolling sign-in investigation.
+  // Keep the chart and the existing summary on the same owner-guarded snapshot.
+  // Each rolling hour is (start, start+3600]. A sampled minute can overlap two
+  // hours. Legacy final denials have ambiguous causes, so mark their hours as
+  // partial without changing the existing 15-minute investigation rule.
   const row = await db.prepare(`SELECT unixepoch() AS asOf,
+    (WITH RECURSIVE hours(start) AS (
+      SELECT unixepoch()-86400 UNION ALL
+      SELECT start+3600 FROM hours WHERE start+3600<unixepoch()
+    ), hourly AS (
+      SELECT h.start, count(CASE WHEN a.event='login_denied' THEN 1 END) AS n,
+        count(CASE WHEN a.event='account_denied' THEN 1 END)>0 OR EXISTS(
+          SELECT 1 FROM security_samples
+          WHERE at>h.start-59 AND at<=h.start+3600 AND route='login'
+            AND event IN ('telemetry_unavailable','denial_log_limited')
+        ) AS partial
+      FROM hours h LEFT JOIN access_events a INDEXED BY access_events_at
+        ON a.at>h.start AND a.at<=h.start+3600
+        AND a.path='/api/accounts/login/verify' AND a.event IN ('login_denied','account_denied')
+      GROUP BY h.start
+    ) SELECT json_group_array(json_array(start,n,partial)) FROM hourly) AS buckets,
+    (SELECT at FROM access_events WHERE id=(SELECT min(id) FROM access_events)
+      AND id>1 AND (SELECT max(id) FROM access_events)-id>=24999) AS retainedFrom,
     (SELECT count(*) FROM (
       SELECT ip FROM access_events
       WHERE at>unixepoch()-900 AND path='/api/accounts/login/verify'
@@ -32,7 +51,13 @@ async function securitySummary(db,ownerArgs) {
     WHERE EXISTS (${OWNER_SESSION})`).bind(...ownerArgs).first();
   if (!row) return reviewJson({error:'Sign in to continue.'},401);
   const cleanupStatus = row.lastCleanup === null ? 'unknown' : row.asOf-row.lastCleanup >= 7200 ? 'stale' : 'current';
-  return reviewJson({...row,cleanupStatus});
+  // The 25,000-ID limit spans all routes. Hours before the oldest retained
+  // event can be truncated even though they are younger than seven days.
+  const {buckets,retainedFrom,...summary} = row;
+  const hourlyDenials = JSON.parse(buckets).map(([start,count,partial]) => ({
+    start,count,partial:Boolean(partial) || (retainedFrom !== null && start<retainedFrom)
+  })).sort((a,b)=>a.start-b.start);
+  return reviewJson({...summary,cleanupStatus,hourlyDenials});
 }
 
 function reviewInput(request, bytes, maxBytes) {
