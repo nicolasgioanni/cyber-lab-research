@@ -59,9 +59,173 @@ test('rejects malformed and contradictory producer markers and failed successful
   const result=await portfolioSnapshot();
   assert.deepEqual([result.public.status,result.public.passed,result.postmark.status,result.postmark.cleanWeeks],['unavailable',null,'unavailable',null]);
 });
-test('upstream errors are isolated and cached',async t=>{
+test('exhausted transient failures are retryable and not cached as null',async t=>{
   const calls=fixture(t,[monday],{});
-  assert.equal(await portfolioSnapshot(),null); assert.equal(await portfolioSnapshot(),null); assert.equal(calls.length,2);
+  assert.equal((await portfolioSnapshot()).retryable,true);
+  const first=calls.length;
+  assert.equal((await portfolioSnapshot()).retryable,true);
+  assert.ok(calls.length>first);
+});
+
+test('retries a transient workflow response once without repeating successful jobs',async t=>{
+  fixture(t,[monday],{12:[pub,post]});
+  const goodFetch=globalThis.fetch, calls=[];
+  globalThis.fetch=async (url,options)=>{
+    calls.push(url);
+    if (calls.length===1) return new Response('',{status:503});
+    return goodFetch(url,options);
+  };
+  const result=await portfolioSnapshot();
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.equal(calls.filter(url=>url.includes('/workflows/')).length,2);
+  assert.equal(calls.filter(url=>url.includes('/jobs?')).length,1);
+});
+
+test('retries a failed body stream and a network failure on individual requests',async t=>{
+  fixture(t,[monday],{12:[pub,post]});
+  const goodFetch=globalThis.fetch, calls=[];
+  globalThis.fetch=async (url,options)=>{
+    calls.push(url);
+    const count=calls.filter(call=>call===url).length;
+    if (url.includes('/workflows/') && count===1) return new Response(new ReadableStream({
+      pull(controller) { controller.error(new Error('connection lost')); }
+    }),{headers:{'Content-Type':'application/json'}});
+    if (url.includes('/jobs?') && count===1) throw new TypeError('network failure');
+    return goodFetch(url,options);
+  };
+  const result=await portfolioSnapshot();
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.equal(calls.filter(url=>url.includes('/workflows/')).length,2);
+  assert.equal(calls.filter(url=>url.includes('/jobs?')).length,2);
+});
+
+test('retries 408 and transient server errors once, then signals retryable',async t=>{
+  fixture(t,[],{});
+  for (const status of [408,500,502,503,504]) {
+    globalThis.caches=undefined;
+    let calls=0;
+    globalThis.fetch=async ()=>{calls++; return new Response('',{status});};
+    const result=await portfolioSnapshot();
+    assert.equal(result.retryable,true,`status ${status}`);
+    assert.equal(calls,2,`status ${status}`);
+  }
+});
+
+test('stalled attempts time out after at least two seconds within the overall budget',async t=>{
+  fixture(t,[],{});
+  globalThis.caches=undefined;
+  const descriptor=Object.getOwnPropertyDescriptor(globalThis,'performance');
+  t.after(()=>Object.defineProperty(globalThis,'performance',descriptor));
+  let elapsed=0;
+  Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>elapsed}});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals=[];
+  globalThis.fetch=(_url,{signal})=>{signals.push(signal); return new Promise(()=>{});};
+  const snapshot=portfolioSnapshot();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(signals.length,1);
+  elapsed=1999; t.mock.timers.tick(1999);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(signals[0].aborted,false);
+  elapsed=3000; t.mock.timers.tick(1001);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(signals[0].aborted,true); assert.equal(signals.length,2);
+  elapsed=4999; t.mock.timers.tick(1999);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(signals[1].aborted,false);
+  elapsed=6000; t.mock.timers.tick(1001);
+  const result=await snapshot;
+  assert.equal(signals[1].aborted,true); assert.equal(signals.length,2);
+  assert.equal(result.retryable,true);
+});
+
+test('rate limits, Retry-After, malformed JSON and invalid metadata are terminal',async t=>{
+  fixture(t,[],{});
+  const cases=[
+    ()=>new Response('',{status:403}),
+    ()=>new Response('',{status:429}),
+    ()=>new Response('',{status:503,headers:{'Retry-After':'30'}}),
+    ()=>new Response('{',{headers:{'Content-Type':'application/json'}}),
+    ()=>Response.json({workflow_runs:[run(17,'2026-10-08T12:00:00Z','schedule',{head_repository:{id:99}}),monday]})
+  ];
+  for (const make of cases) {
+    globalThis.caches=undefined;
+    let calls=0;
+    globalThis.fetch=async ()=>{calls++; return make();};
+    assert.equal(await portfolioSnapshot(),null);
+    assert.equal(calls,1);
+  }
+});
+
+test('rate-limit cooldown is cached and suppresses rapid requests',async t=>{
+  fixture(t,[],{});
+  t.mock.method(console,'warn',()=>{});
+  let now=Date.now(), saved, expires=0, calls=0;
+  Date.now=()=>now;
+  globalThis.caches={default:{match:async()=>now<expires?saved.clone():undefined,put:async (_key,response)=>{
+    saved=response.clone();
+    const ttl=Number(/max-age=(\d+)/.exec(response.headers.get('Cache-Control'))?.[1]);
+    assert.equal(ttl,120); expires=now+ttl*1000;
+  }}};
+  globalThis.fetch=async()=>{calls++; return new Response('',{status:429,headers:{'Retry-After':'120'}});};
+  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,1);
+  now+=119000;
+  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,1);
+  now+=1000;
+  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,2);
+});
+
+test('diagnostics do not expose provider exceptions or malformed body content',async t=>{
+  fixture(t,[],{});
+  globalThis.caches=undefined;
+  const warn=t.mock.method(console,'warn',()=>{});
+  const sensitive=['private-provider-body','https://private.example/token','secret-token-value'];
+  globalThis.fetch=async()=>{throw new Error(sensitive.join(' '));};
+  assert.equal((await portfolioSnapshot()).retryable,true);
+  globalThis.fetch=async()=>new Response('{'+sensitive.join(' '),{headers:{'Content-Type':'application/json'}});
+  assert.equal(await portfolioSnapshot(),null);
+  const logs=warn.mock.calls.map(call=>call.arguments.join(' ')).join('\n');
+  assert.match(logs,/network/); assert.match(logs,/validation/);
+  for (const value of sensitive) assert.equal(logs.includes(value),false);
+});
+
+test('malformed jobs for one run do not replace the independent trusted column',async t=>{
+  const calls=fixture(t,[tuesday,monday],{13:[pub],12:{total_count:2,jobs:[post]}});
+  t.mock.method(console,'warn',()=>{});
+  const result=await portfolioSnapshot();
+  assert.equal(result.public.status,'pass'); assert.equal(result.public.runId,13);
+  assert.equal(result.postmark,null); assert.equal(result.retryable,undefined);
+  assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,1);
+  assert.equal(calls.filter(url=>url.includes('/13/attempts/')).length,1);
+});
+
+test('a transient failure of one jobs request preserves the independent valid column',async t=>{
+  fixture(t,[tuesday,monday],{13:[pub],12:[post]});
+  const goodFetch=globalThis.fetch, calls=[];
+  globalThis.fetch=async (url,options)=>{
+    calls.push(url);
+    if (url.includes('/12/attempts/')) throw new TypeError('network failure');
+    return goodFetch(url,options);
+  };
+  const result=await portfolioSnapshot();
+  assert.equal(result.public.status,'pass'); assert.equal(result.public.runId,13);
+  assert.notEqual(result.postmark?.status,'review');
+  assert.equal(result.retryable,true);
+  assert.equal(calls.filter(url=>url.includes('/13/attempts/')).length,1);
+  assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,2);
+});
+
+test('ignores a cached v1 null and stores the new result under a versioned key',async t=>{
+  const calls=fixture(t,[monday],{12:[pub,post]});
+  const keys=[];
+  globalThis.caches={default:{match:async key=>{
+    keys.push(String(key));
+    return String(key).includes('/v1/') ? Response.json(null) : undefined;
+  },put:async (key)=>{keys.push(String(key));}}};
+  const result=await portfolioSnapshot();
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.ok(calls.length>0);
+  assert.ok(keys.length>=2); assert.ok(keys.every(key=>!key.includes('/v1/')));
 });
 
 test('invalid trusted metadata does not select an older success',async t=>{

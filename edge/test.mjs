@@ -1103,8 +1103,8 @@ test('owner monitoring separates lab alerts from examples, grants no guest acces
   assert.equal(result.status,200);
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
-  assert.equal(data.portfolio,null);
-  assert.equal(portfolioCalls,1);
+  assert.deepEqual(data.portfolio,{public:null,postmark:null,retryable:true});
+  assert.equal(portfolioCalls,2);
   assert.equal(data.home.source,'synthetic');
   assert.equal(data.home.alerts.length,1);
   assert.ok(data.lab.alerts.some(x=>x.event==='owner_role_changed'));

@@ -62,3 +62,129 @@ test('private events do not start monitoring without the owner review link',()=>
   ui.events['lab-private-verified']();
   assert.equal(ui.requests,0);
 });
+
+function pollingDashboard(responses,{realRender=false}={}) {
+  const events={}, documentEvents={}, timers=new Map(), requests=[], renders=[];
+  let nextTimer=0;
+  const window={labBrowserSession:{fetch(path,options){
+    requests.push({path,signal:options.signal});
+    const response=responses.shift();
+    if (!response) throw Error('unexpected request '+path);
+    return typeof response==='function' ? response(path,options) : Promise.resolve({ok:true,json:async()=>response});
+  }},addEventListener(name,fn){ events[name]=fn; }};
+  const document={hidden:false,createElement:tag=>new Node(tag),addEventListener(name,fn){ documentEvents[name]=fn; }};
+  const root={setAttribute(){},remove(){ this.removed=true; }};
+  const panel={replaceChildren(){},contains(){ return false; },querySelectorAll(){ return []; }};
+  const script=source.replace("  window.addEventListener('lab-private-ready', start);",`
+  window.testPolling={
+    init(){ view={root:window.testRoot,checked:{},panels:new Map([['Overview',window.testPanel]]),active:'Overview'}; },
+    refresh, clear,
+    getView(){ return view; },
+    setRevocation(value){ revocation=value; },
+    useDevices(state){ view.active='Devices'; view.panels.set('Devices',window.testPanel);
+      view.snapshot={}; view.state=state; view.deviceKey=JSON.stringify(state);
+      view.portfolioChecked=true; view.quickRetryPending=true; }
+  };
+  ${realRender ? '' : 'render=()=>window.testRender(view);'}
+  window.addEventListener('lab-private-ready', start);`);
+  window.testRoot=root;
+  window.testPanel=panel;
+  window.testRender=value=>renders.push({portfolio:value.snapshot.portfolio,quick:value.quickRetryPending});
+  runInNewContext(script,{window,document,location:{pathname:'/dashboard'},Date,
+    setTimeout(fn,delay){ const id=++nextTimer; timers.set(id,{fn,delay}); return id; },
+    clearTimeout(id){ timers.delete(id); },AbortController,AbortSignal,Event});
+  window.testPolling.init();
+  return { ...window.testPolling,events,documentEvents,document,timers,requests,renders,root,
+    fire(){ const [id,timer]=timers.entries().next().value; timers.delete(id); return timer.fn(); } };
+}
+const snapshot=portfolio=>({asOf:now,portfolio});
+const transient={retryable:true,public:null,postmark:null};
+const recovered={public:{at:now,status:'pass'},postmark:{at:now,status:'review'}};
+const responseSet=portfolio=>[snapshot(portfolio),{},{}];
+
+test('cold-load transient failure retries once early and recovers automatically',async()=>{
+  const ui=pollingDashboard([...responseSet(transient),snapshot(recovered),{}]);
+  await ui.refresh();
+  assert.equal([...ui.timers.values()][0].delay,4000);
+  assert.equal(ui.renders.at(-1).quick,true);
+  await ui.fire();
+  assert.equal(ui.renders.at(-1).portfolio,recovered);
+  assert.equal(ui.renders.at(-1).quick,false);
+  assert.equal([...ui.timers.values()][0].delay,30000);
+  assert.equal(ui.requests.filter(r=>r.path.endsWith('/monitor')).length,2);
+});
+
+test('retrying labels apply only to missing columns during the quick retry',()=>{
+  const render=dashboard().render;
+  const card=render({retryable:true,public:null,postmark:{at:now,status:'review',cleanWeeks:2}},true);
+  assert.match(card.textContent,/Site checks.*Retrying….*DMARC reporting.*Review/s);
+  assert.equal((card.textContent.match(/Retrying…/g) || []).length,1);
+  assert.doesNotMatch(render(transient,false).textContent,/Retrying…/);
+  const stale=render({public:{at:now-36*3600-1,status:'pass'},postmark:{at:now+1,status:'review'}},true);
+  assert.match(stale.textContent,/Hold · stale.*Hold · no current report/s);
+  assert.doesNotMatch(stale.textContent,/Retrying…/);
+});
+
+test('repeated transient failures return to ordinary polling and terminal misses do not retry early',async()=>{
+  const ui=pollingDashboard([...responseSet(transient),snapshot(transient),{},snapshot(transient),{}]);
+  await ui.refresh();
+  await ui.fire();
+  assert.equal([...ui.timers.values()][0].delay,30000);
+  assert.equal(ui.renders.at(-1).quick,false);
+  await ui.fire();
+  assert.equal([...ui.timers.values()][0].delay,30000);
+  const terminal=pollingDashboard(responseSet({public:null,postmark:null}));
+  await terminal.refresh();
+  assert.equal([...terminal.timers.values()][0].delay,30000);
+});
+
+test('manual refresh replaces the early timer and hides the retry indication',async()=>{
+  const ui=pollingDashboard([...responseSet(transient),...responseSet(transient)]);
+  await ui.refresh();
+  await ui.refresh(true);
+  assert.equal(ui.timers.size,1);
+  assert.equal([...ui.timers.values()][0].delay,30000);
+  assert.equal(ui.renders.at(-1).quick,false);
+});
+
+test('suspension and hidden teardown cancel the early timer and pending revocation',async()=>{
+  for (const action of ['suspend','hidden']) {
+    const ui=pollingDashboard(responseSet(transient));
+    await ui.refresh();
+    const revocation=new AbortController();
+    ui.setRevocation(revocation);
+    if (action==='hidden') { ui.document.hidden=true; ui.documentEvents.visibilitychange(); }
+    else ui.events['lab-private-suspended']();
+    assert.equal(ui.timers.size,0);
+    assert.equal(revocation.signal.aborted,true);
+    assert.equal(ui.getView(),null);
+    assert.equal(ui.root.removed,true);
+  }
+});
+
+test('teardown aborts an in-flight early retry without scheduling another timer',async()=>{
+  let resolveMonitor;
+  const ui=pollingDashboard([...responseSet(transient),()=>new Promise(resolve=>{ resolveMonitor=resolve; }),{}]);
+  await ui.refresh();
+  const retry=ui.fire();
+  assert.equal(ui.renders.at(-1).quick,true);
+  const monitor=ui.requests.at(-2);
+  ui.clear();
+  assert.equal(monitor.signal.aborted,true);
+  resolveMonitor({ok:true,json:async()=>snapshot(recovered)});
+  await retry;
+  assert.equal(ui.timers.size,0);
+  assert.equal(ui.getView(),null);
+});
+
+
+test('refresh preserves a pending device confirmation when device state is unchanged',async()=>{
+  const state={mode:'enforced',current:'mac',devices:['mac','iphone']};
+  const ui=pollingDashboard([snapshot(transient),state,{}],{realRender:true});
+  ui.useDevices(state);
+  const revocation=new AbortController();
+  ui.setRevocation(revocation);
+  await ui.refresh(true);
+  assert.equal(revocation.signal.aborted,false);
+  assert.equal([...ui.timers.values()][0].delay,30000);
+});

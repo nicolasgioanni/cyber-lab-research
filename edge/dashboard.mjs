@@ -75,23 +75,73 @@ async function ownerMonitor(request,env,ownerArgs) {
 // The dashboard consumes only a small, public producer contract. The cache contains
 // the projected result, never GitHub's response or any owner request information.
 const PORTFOLIO_API='https://api.github.com/repos/nicolasgioanni/Smart-Porfolio';
-const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v1/summary';
+const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v2/summary';
 const PORTFOLIO_WORKFLOW=466196683, PORTFOLIO_REPO=1285636508;
 
-async function portfolioJson(url,signal) {
-  const res=await fetch(url,{headers:{'Accept':'application/vnd.github+json','User-Agent':'cyber-lab-owner-dashboard',
-    'X-GitHub-Api-Version':'2022-11-28'},redirect:'manual',signal});
-  if (res.status!==200 || res.redirected || !/^[ \t]*application\/json[ \t]*(?:;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8")[ \t]*)?$/i.test(res.headers.get('content-type') || '') || !res.body) throw Error();
+// Distinguish transport failures from invalid or untrusted producer responses.
+const PORTFOLIO_NETWORK=Symbol('network'), PORTFOLIO_TIMEOUT=Symbol('timeout'), PORTFOLIO_HTTP=Symbol('http'),
+  PORTFOLIO_RATE=Symbol('rate-limit'), PORTFOLIO_VALIDATION=Symbol('response-validation');
+const portfolioTemporary=error=>[PORTFOLIO_NETWORK,PORTFOLIO_TIMEOUT,PORTFOLIO_HTTP].includes(error);
+const PORTFOLIO_CATEGORIES=new Set([PORTFOLIO_NETWORK,PORTFOLIO_TIMEOUT,PORTFOLIO_HTTP,PORTFOLIO_RATE,PORTFOLIO_VALIDATION]);
+function portfolioDiagnostic(stage,error) {
+  console.warn('Portfolio monitor',stage,PORTFOLIO_CATEGORIES.has(error)?error.description:'response-validation');
+}
+async function portfolioRead(url,context,controller) {
+  let res;
+  try {
+    res=await fetch(url,{headers:{'Accept':'application/vnd.github+json','User-Agent':'cyber-lab-owner-dashboard',
+      'X-GitHub-Api-Version':'2022-11-28'},redirect:'manual',signal:controller.signal});
+  } catch { throw PORTFOLIO_NETWORK; }
+  if (controller.signal.aborted) throw PORTFOLIO_TIMEOUT;
+  const retryAfter=res.headers.get('retry-after');
+  if (retryAfter || res.status===403 || res.status===429) {
+    const seconds=/^\d+$/.test(retryAfter || '') ? Number(retryAfter) :
+      Math.ceil((Date.parse(retryAfter || '')-Date.now())/1000);
+    const reset=(res.status===403 || res.status===429) ?
+      Number(res.headers.get('x-ratelimit-reset'))-Math.floor(Date.now()/1000) : 0;
+    context.backoff=Math.min(86400,Math.max(context.backoff,60,Number.isFinite(seconds)?seconds:0,Number.isFinite(reset)?reset:0));
+    throw PORTFOLIO_RATE;
+  }
+  if (!res.redirected && (res.status===408 || [500,502,503,504].includes(res.status))) throw PORTFOLIO_HTTP;
+  if (res.status!==200 || res.redirected || !/^[ \t]*application\/json[ \t]*(?:;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8")[ \t]*)?$/i.test(res.headers.get('content-type') || '') || !res.body) throw PORTFOLIO_VALIDATION;
   const reader=res.body.getReader(), chunks=[];
   let size=0;
   for (;;) {
-    const {done,value}=await reader.read();
-    if (done) break;
-    size+=value.length;
-    if (size>1048576) { await reader.cancel(); throw Error(); }
-    chunks.push(value);
+    let part;
+    try { part=await reader.read(); } catch { throw PORTFOLIO_NETWORK; }
+    if (controller.signal.aborted) throw PORTFOLIO_TIMEOUT;
+    if (part.done) break;
+    size+=part.value.length;
+    if (size>1048576) throw PORTFOLIO_VALIDATION;
+    chunks.push(part.value);
   }
-  return JSON.parse(await new Blob(chunks).text());
+  try { return JSON.parse(await new Blob(chunks).text()); } catch { throw PORTFOLIO_VALIDATION; }
+}
+async function portfolioJson(url,context,stage) {
+  let previous;
+  for (let attempt=0;attempt<2;attempt++) {
+    const remaining=context.deadline-performance.now();
+    // An initial jobs request can use the remaining budget; retries need at least two seconds.
+    if (remaining<=0 || (attempt>0 && remaining<2000) || context.backoff) {
+      const error=previous || PORTFOLIO_TIMEOUT;
+      portfolioDiagnostic(stage,error);
+      throw error;
+    }
+    const controller=new AbortController();
+    let timer;
+    try {
+      const value=await Promise.race([portfolioRead(url,context,controller),
+        new Promise((_,reject)=>{ timer=setTimeout(()=>{controller.abort(); reject(PORTFOLIO_TIMEOUT);},Math.min(2800,remaining)); })]);
+      if (previous) portfolioDiagnostic(stage,previous);
+      return value;
+    } catch (error) {
+      if (!portfolioTemporary(error) || attempt===1 || context.backoff) {
+        portfolioDiagnostic(stage,error);
+        throw error;
+      }
+      previous=error;
+    } finally { clearTimeout(timer); controller.abort(); }
+  }
 }
 
 function portfolioRun(run) {
@@ -144,27 +194,37 @@ async function portfolioSnapshot() {
     const cached=await cache?.match(PORTFOLIO_CACHE);
     if (cached) return await cached.json();
   } catch { /* cache errors must not affect the dashboard */ }
-  let result=null;
-  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),3000);
+  let result=null, retryable=false;
+  const context={deadline:performance.now()+6000,backoff:0};
   try {
-    const data=await portfolioJson(PORTFOLIO_API+'/actions/workflows/'+PORTFOLIO_WORKFLOW+'/runs?branch=main&per_page=20',controller.signal);
-    if (!Array.isArray(data.workflow_runs)) throw Error();
+    const data=await portfolioJson(PORTFOLIO_API+'/actions/workflows/'+PORTFOLIO_WORKFLOW+'/runs?branch=main&per_page=20',context,'list');
+    if (!Array.isArray(data.workflow_runs)) { portfolioDiagnostic('list',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION; }
     const candidates=data.workflow_runs.filter(run=>['schedule','workflow_dispatch'].includes(run.event));
-    if (candidates.some(run=>!portfolioRun(run))) throw Error();
+    if (candidates.some(run=>!portfolioRun(run))) { portfolioDiagnostic('list',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION; }
     const runs=candidates.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at) || b.id-a.id);
     const publicRun=runs[0], postmarkRun=runs.find(run=>run.event==='workflow_dispatch' || portfolioMonday(run));
     const selected=[...new Map([publicRun,postmarkRun].filter(Boolean).map(run=>[run.id,run])).values()];
     const jobs=new Map(await Promise.all(selected.filter(run=>run.status==='completed').map(async run=>{
-      const value=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',controller.signal);
-      if (!Array.isArray(value.jobs) || !Number.isSafeInteger(value.total_count) || value.total_count!==value.jobs.length) throw Error();
-      return [run.id,value];
+      try {
+        const value=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',context,'jobs');
+        if (!Array.isArray(value.jobs) || !Number.isSafeInteger(value.total_count) || value.total_count!==value.jobs.length) {
+          portfolioDiagnostic('jobs',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION;
+        }
+        return [run.id,value];
+      } catch (error) {
+        if (portfolioTemporary(error)) retryable=true;
+        return [run.id,null];
+      }
     })));
-    result={public:publicRun?portfolioResult(publicRun,jobs.get(publicRun.id),'public'):null,
-      postmark:postmarkRun?portfolioResult(postmarkRun,jobs.get(postmarkRun.id),'postmark'):null};
-  } catch { result=null; }
-  finally { clearTimeout(timer); }
+    // Each selected run is independent; a failed or invalid jobs page cannot supply that column.
+    const project=(run,kind)=>run && (run.status!=='completed' || jobs.get(run.id)) ? portfolioResult(run,jobs.get(run.id),kind) : null;
+    result={public:project(publicRun,'public'),postmark:project(postmarkRun,'postmark')};
+    if (selected.length && !result.public && !result.postmark) result=null;
+  } catch (error) { retryable=portfolioTemporary(error); }
+  if (retryable && !context.backoff) return {...(result || {public:null,postmark:null}),retryable:true};
   try {
-    if (cache) await cache.put(PORTFOLIO_CACHE,Response.json(result,{headers:{'Cache-Control':'public, max-age='+(result?'600':'60')}}));
+    if (cache) await cache.put(PORTFOLIO_CACHE,Response.json(result,{headers:{'Cache-Control':'public, max-age='+
+      (context.backoff || (result?'600':'60'))}}));
   } catch { /* cache availability is optional */ }
   return result;
 }
