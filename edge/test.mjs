@@ -1473,3 +1473,42 @@ test('owner site checks use a private, reusable projection and do not forward br
     assert.deepEqual(keys,['accept','user-agent','x-github-api-version']);
   }
 });
+
+test('daily mail reads require an active signed owner throughout and fail independently of weekly reporting',async t=>{
+  t.mock.method(globalThis,'fetch',async()=>{throw Error('offline fixture');});
+  const e=env(),path='/api/review/monitor';
+  await call(e,'/verify');
+  const owner=accountFixture(e,'active',true),guest=accountFixture(e,'active');
+  const now=Math.floor(Date.now()/1000),weekly=weeklyReportFixture(now),coverage=coverageFixture(now);
+  const item={at:now-100,next:now+80000,delivery:'delivered',gap:'waiting',due:now+172700,alertAt:null,problem:'none'};
+  const daily={version:1,asOf:now,enabled:true,root:item,lab:item,notify:item};
+  const dailyCalls=[];
+  e.LAB_DMARC_GUARD_ENV='production';
+  e.LAB_DAILY_MAIL={readDaily:async(...args)=>{dailyCalls.push(args);return daily;}};
+  assert.equal((await call(e,path,{cookie:owner.cookie})).status,401);
+  assert.equal((await browserCall(e,guest,path)).status,403);
+  assert.notEqual((await call(e,path,{cookie:owner.cookie,otherHost:'https://preview.pages.dev'})).status,200);
+  assert.deepEqual(dailyCalls,[]);
+  const result=await browserCall(e,owner,path);
+  assert.equal(result.status,200);
+  assert.match(result.headers.get('Cache-Control'),/no-store/);
+  const {portfolio}=await result.json();
+  assert.equal(portfolio.coverage,null);
+  assert.deepEqual(portfolio.daily,daily);
+  assert.deepEqual(dailyCalls,[[]]);
+  e.LAB_DMARC_GUARD={fetch:async url=>Response.json(url.endsWith('/weekly') ? weekly : coverage)};
+  for (const readDaily of [async()=>({...daily,raw:'unused'}),async()=>{ throw Error('unavailable'); }]) {
+    e.LAB_DAILY_MAIL={readDaily};
+    const partial=await (await browserCall(e,owner,path)).json();
+    assert.equal(Object.hasOwn(partial.portfolio,'daily'),false);
+    assert.deepEqual(partial.portfolio.coverage,coverage);
+    assert.deepEqual(partial.portfolio.postmark,weekly);
+  }
+  e.LAB_DAILY_MAIL={async readDaily(){
+    e.LAB_EVENTS.engine.prepare('DELETE FROM account_sessions WHERE digest=?').run(owner.digest);
+    return daily;
+  }};
+  const ended=await browserCall(e,owner,path);
+  assert.equal(ended.status,401);
+  assert.deepEqual(await ended.json(),{error:'Sign in to continue.'});
+});

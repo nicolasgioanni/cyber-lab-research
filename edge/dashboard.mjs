@@ -145,10 +145,49 @@ function weeklySnapshot(env,mode,origin) {
 function coverageSnapshot(env,mode,origin) {
   return guardSnapshot(env,mode,origin,'https://guard.internal/v1/coverage',cleanCoverage);
 }
-async function guardSnapshot(env,mode,origin,url,validate) {
-  const eligible=OWNER_PORTAL ? origin==='https://owner.lab.nicolasmgioanni.dev' && mode==='enforced' :
+function mailMonitorEligible(env,mode,origin) {
+  if (env.LAB_DMARC_GUARD_ENV!=='production') return false;
+  return OWNER_PORTAL ? origin==='https://owner.lab.nicolasmgioanni.dev' && mode==='enforced' :
     origin==='https://lab.nicolasmgioanni.dev' && ['staged','enforced'].includes(mode);
-  if (!eligible || env.LAB_DMARC_GUARD_ENV!=='production' || !env.LAB_DMARC_GUARD) return null;
+}
+
+// The daily timer returns only a fixed, read-only projection. Delivery and
+// aggregate coverage can refer to different attempts on the same domain.
+function cleanDaily(data,now) {
+  const time=(t,limit)=>Number.isSafeInteger(t) && t>0 && t<=limit;
+  if (!guardKeys(data,['version','asOf','enabled','root','lab','notify']) ||
+      data.version!==1 || !time(data.asOf,now) || now-data.asOf>2700 || typeof data.enabled!=='boolean') return null;
+  const {version,asOf,enabled}=data;
+  const out={version,asOf,enabled};
+  for (const key of ['root','lab','notify']) {
+    const item=data[key];
+    if (!guardKeys(item,['at','next','delivery','gap','due','alertAt','problem'])) return null;
+    const {at,next,delivery,gap,due,alertAt,problem}=item;
+    if (![at,alertAt].every(t=>t===null || time(t,asOf)) ||
+        ![next,due].every(t=>t===null || time(t,asOf+48*3600)) ||
+        !['none','submitted','delivered','unconfirmed','failed'].includes(delivery) ||
+        !['none','waiting','covered','overdue','unavailable'].includes(gap) ||
+        !['none','failure','unconfirmed','missed','unavailable'].includes(problem) ||
+        (delivery==='none')!==(at===null) ||
+        (gap==='waiting' && (due===null || due<asOf)) ||
+        (gap==='overdue' && (due===null || due>asOf))) return null;
+    out[key]={at,next,delivery,gap,due,alertAt,problem};
+  }
+  return out;
+}
+async function dailySnapshot(env,mode,origin) {
+  if (!mailMonitorEligible(env,mode,origin) || !env.LAB_DAILY_MAIL) return null;
+  let timer;
+  try {
+    const data=await Promise.race([env.LAB_DAILY_MAIL.readDaily(),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(null),2000);})]);
+    return cleanDaily(data,Math.floor(Date.now()/1000));
+  } catch { return null; }
+  finally { clearTimeout(timer); }
+}
+
+async function guardSnapshot(env,mode,origin,url,validate) {
+  if (!mailMonitorEligible(env,mode,origin) || !env.LAB_DMARC_GUARD) return null;
   const controller=new AbortController();
   let timer;
   try {
@@ -230,12 +269,13 @@ async function ownerMonitor(request,env,ownerArgs) {
   const db=env.LAB_EVENTS;
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
   const origin=new URL(request.url).origin;
-  const [lab,home,site,emailSecurity,postmark,coverage]=await Promise.all([
+  const [lab,home,site,emailSecurity,postmark,coverage,daily]=await Promise.all([
     labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(db),
     emailSecuritySnapshot(env,state.mode,state.now,origin),weeklySnapshot(env,state.mode,origin),
-    coverageSnapshot(env,state.mode,origin)]);
+    coverageSnapshot(env,state.mode,origin),dailySnapshot(env,state.mode,origin)]);
   // Join only inside this owner request. No mail data enters the public site cache.
   const portfolio={...site,postmark,coverage};
+  if (daily) portfolio.daily=daily;
   if (coverage) portfolio.reportingDns=await reportingDns();
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
   return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});

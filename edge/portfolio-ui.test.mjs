@@ -143,6 +143,60 @@ test('only a current confirmed gap appears in Overview and Alerts',()=>{
   assert.match(alerts(lab,true,overdue).textContent,/Critical Device revoked 2 open/);
 });
 
+const dailyEntry={delivery:'delivered',at:now-60,next:now+3600,gap:'covered',due:null,
+  problem:'none',alertAt:null};
+const daily={version:1,asOf:now,enabled:true,
+  root:{...dailyEntry,delivery:'submitted',gap:'waiting',due:now+7200},
+  lab:{...dailyEntry,problem:'missed',gap:'overdue',due:now-3600,alertAt:now-120},
+  notify:dailyEntry};
+
+test('daily delivery and report windows display independently of other domains and weekly evidence',()=>{
+  const ui=dashboard();
+  const text=ui.render({postmark:report,coverage:live,daily}).textContent;
+  assert.match(text,/0 \/ 2.*RootDNS unconfirmed 7 8 3.*Daily Gmail tests Running · Updated 2027-01-15 08:00:00 UTC/s);
+  assert.match(text,/Root Delivery Submitted Last test 2027-01-15 07:59:00 UTC Next test 2027-01-15 09:00:00 UTC DMARC · 48h Awaiting report Oldest deadline 2027-01-15 10:00:00 UTC Last alert None recorded/);
+  assert.match(text,/lab Delivery Delivered.*DMARC · 48h Overdue Oldest deadline 2027-01-15 07:00:00 UTC Open issue Scheduled test missed Last alert 2027-01-15 07:58:00 UTC/s);
+  assert.match(text,/notify\.lab Delivery Delivered.*DMARC · 48h Covered Last alert None recorded/s);
+  const separate=ui.render({daily:{...daily,enabled:false}}).textContent;
+  assert.match(separate,/Live mail coverage unavailable.*Daily Gmail tests Paused.*Next test Paused.*Open issue Scheduled test missed/s);
+  assert.doesNotMatch(separate,/09:00:00 UTC/);
+  assert.equal(ui.requests,0);
+});
+
+test('Alerts include earlier delivery issues and independent overdue report windows',()=>{
+  const {alerts}=dashboard(), lab={alerts:[],recovered:[]};
+  assert.match(alerts(lab,true,live,daily).textContent,/Warning lab · Scheduled test missed 2 open/);
+  assert.match(alerts(lab,false,live,daily).textContent,
+    /lab · Scheduled test missed Daily Gmail test.*lab · DMARC coverage overdue Oldest deadline · 2027-01-15 07:00:00 UTC/s);
+  const issues={...daily,root:{...dailyEntry,problem:'failure',delivery:'failed'},
+    lab:{...dailyEntry,problem:'unconfirmed',delivery:'unconfirmed'},
+    notify:{...dailyEntry,problem:'unavailable',gap:'unavailable'}};
+  assert.match(alerts(lab,false,null,issues).textContent,
+    /Root · Delivery failed.*lab · Delivery unconfirmed.*notify\.lab · Monitor unavailable/s);
+  const urgent={...lab,alerts:[{event:'device_revoked',severity:'critical'}]};
+  assert.match(alerts(urgent,true,{...live,gap:'overdue'},issues).textContent,/Critical Device revoked 5 open/);
+  assert.match(alerts(lab,true,live,{...daily,lab:dailyEntry}).textContent,/No active alerts/);
+});
+
+test('stale, missing or invalid daily snapshots cannot produce live test status or open incidents',()=>{
+  const {alerts,render}=dashboard(), lab={alerts:[],recovered:[]};
+  for (const data of [null,{...daily,version:2},{...daily,asOf:now-2701},{...daily,asOf:now+1}]) {
+    const text=render({daily:data}).textContent;
+    assert.match(text,/Daily test status (is stale|unavailable)/);
+    assert.doesNotMatch(text,/Submitted|Delivered|Overdue|Scheduled test missed|Covered/);
+    assert.match(alerts(lab,true,null,data).textContent,/No active alerts/);
+  }
+  assert.match(render({daily:{...daily,asOf:now-2700}}).textContent,/Root Delivery Submitted/);
+  const malformed={delivery:'<invalid>',at:now+1,next:Number.MAX_SAFE_INTEGER,problem:'__proto__',
+    gap:['overdue'],due:'bad',alertAt:-1};
+  const untrusted={...daily,root:malformed,lab:malformed,notify:malformed};
+  const card=render({daily:untrusted});
+  assert.match(card.textContent,/Root Delivery Unavailable Last test Unavailable Next test Unavailable DMARC · 48h Unavailable Last alert Unavailable/);
+  assert.doesNotMatch(card.textContent,/<invalid>|__proto__|Oldest deadline/);
+  assert.equal(links(card).length,0);
+  assert.match(alerts(lab,true,null,untrusted).textContent,/No active alerts/);
+});
+
 test('private events do not start monitoring without the owner review link',()=>{
   const ui=dashboard();
   ui.events['lab-private-ready']();

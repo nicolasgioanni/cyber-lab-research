@@ -45,6 +45,10 @@ The exclusive period end is Monday at 00:00 UTC. The report window opens that Mo
 
 The owner monitor requests `GET https://guard.internal/v1/coverage` over the same private service binding. It accepts only version 1 summaries up to 45 minutes old with bounded counts, timestamps and fixed status labels. Missing data stays unavailable. The dashboard receives no addresses, raw reports or credentials. The response is never cached.
 
+**Daily Gmail tests** shows the last result, next test, oldest outstanding 48-hour deadline and last alert for each of the three other domains. **Submitted** confirms the sending service took the message. **Delivered** requires independent confirmation. **Unconfirmed** calls for review. The matching period must cover the test time for that domain. A new test leaves earlier gaps open. These results are separate from the weekly score.
+
+The production owner view reads a summary through the private `LAB_DAILY_MAIL` binding. It sends no browser data and cannot trigger deliveries. Missing, invalid or stale snapshots appear as unavailable. The alert monitor runs independently of the dashboard.
+
 **Reporting DNS** in the owner view checks the root, lab and notification policies against Cloudflare and Google Public DNS. The server requests only those three fixed TXT names, with no browser headers or credentials. A match requires one record from each resolver with the expected policy and aggregate destination. The result can be reused for one minute. A mismatch, timeout or disagreement does not confirm reporting. DNS confirmation and received report counts are independent, and neither controls portfolio policy changes.
 
 ## Private email security guard

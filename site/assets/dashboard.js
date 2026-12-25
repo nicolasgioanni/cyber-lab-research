@@ -197,25 +197,58 @@
     const fresh=(at,age)=>Number.isSafeInteger(at) && at>0 && at<=now && now-at<=age;
     return fresh(data?.asOf,2700) && fresh(data?.collected,86400) ? data.gap : 'unavailable';
   }
-  function alerts(lab,compact=false,coverage) {
+  const mailDomains=[['root','Root'],['lab','lab'],['notify','notify.lab']];
+  const dailyProblems={none:null,failure:'Delivery failed',unconfirmed:'Delivery unconfirmed',
+    missed:'Scheduled test missed',unavailable:'Monitor unavailable'};
+  function dailyChecks(data) {
+    const now=Math.floor(Date.now()/1000);
+    if (data?.version!==1 || typeof data.enabled!=='boolean' || !Number.isSafeInteger(data.asOf) ||
+        data.asOf<=0 || data.asOf>now) return {error:'Daily test status unavailable.'};
+    if (now-data.asOf>2700) return {error:'Daily test status is stale.'};
+    const stamp=(at,latest=now)=>Number.isSafeInteger(at) && at>0 && at<=latest ? time(at) : 'Unavailable';
+    const label=(labels,value,fallback='Unavailable')=>typeof value==='string' && Object.hasOwn(labels,value) ? labels[value] : fallback;
+    const entries=mailDomains.map(([key,title])=>{
+      const entry=data[key] || {};
+      return {title,
+        delivery:label({none:'No test yet',submitted:'Submitted',delivered:'Delivered',
+          unconfirmed:'Unconfirmed',failed:'Failed'},entry.delivery),
+        level:entry.delivery==='failed' ? 'critical' : entry.delivery==='unconfirmed' ? 'warning' : '',
+        at:entry.at===null && entry.delivery==='none' ? 'No test yet' : stamp(entry.at),
+        next:data.enabled ? stamp(entry.next,now+2*86400) : 'Paused',
+        gap:label({none:'No window yet',waiting:'Awaiting report',covered:'Covered',
+          overdue:'Overdue',unavailable:'Unavailable'},entry.gap),
+        overdue:entry.gap==='overdue',
+        deadline:['waiting','overdue'].includes(entry.gap) ? stamp(entry.due,now+2*86400) : null,
+        alert:entry.alertAt===null ? 'None recorded' : stamp(entry.alertAt),
+        issue:label(dailyProblems,entry.problem,null)};
+    });
+    return {entries,enabled:data.enabled,asOf:stamp(data.asOf)};
+  }
+  function alerts(lab,compact=false,coverage,daily) {
     const card=panel('Lab alerts',compact && 'Alerts');
-    const overdue=reportGap(coverage)==='overdue';
-    const warning='DMARC coverage overdue';
-    const open=lab.alerts.length+Number(overdue);
+    const warnings=[];
+    if (reportGap(coverage)==='overdue')
+      warnings.push(['DMARC coverage overdue','No report covering a confirmed delivery after 48 hours.']);
+    for (const entry of dailyChecks(daily).entries || []) {
+      if (entry.issue) warnings.push([entry.title+' · '+entry.issue,'Daily Gmail test']);
+      if (entry.overdue)
+        warnings.push([entry.title+' · DMARC coverage overdue','Oldest deadline · '+entry.deadline]);
+    }
+    const open=lab.alerts.length+warnings.length;
     if (compact) {
       const top=lab.alerts[0];
       card.classList.add('monitor-banner');
-      card.dataset.level=top?.severity || (overdue ? 'warning' : 'quiet');
+      card.dataset.level=top?.severity || (warnings.length ? 'warning' : 'quiet');
       if (open) {
         card.append(element('span',name(card.dataset.level),'monitor-severity'),
-          element('strong',top ? name(top.event) : warning),element('span',open+' open','monitor-meta'));
+          element('strong',top ? name(top.event) : warnings[0][0]),element('span',open+' open','monitor-meta'));
       } else card.append(element('span','No active alerts in the recorded events.'));
       return card;
     }
     card.append(element('h3','Open alerts'));
     if (!open) card.append(element('p','No active alerts in the recorded events.'));
     for (const alert of lab.alerts) row(card,name(alert.event),name(alert.severity)+' · '+alert.count+' · '+time(alert.at),alert.severity);
-    if (overdue) row(card,warning,'No report covering a confirmed delivery after 48 hours.','warning');
+    for (const [title,detail] of warnings) row(card,title,detail,'warning');
     card.append(element('h3','Resolved in the last 24 hours'));
     if (!lab.recovered.length) card.append(element('p','No recent resolutions.'));
     for (const alert of lab.recovered) row(card,name(alert.event),'Resolved · '+time(alert.at));
@@ -296,7 +329,31 @@
     columns.append(siteColumn,mailColumn);
     card.append(columns);
     mailCoverage(card,columns,portfolio?.coverage,portfolio?.reportingDns,mailFreshness==='Current' ? mail.status : null);
+    dailyMailStatus(card,portfolio?.daily);
     return card;
+  }
+  function dailyMailStatus(card,data) {
+    const daily=dailyChecks(data);
+    card.append(element('h3','Daily Gmail tests'));
+    if (daily.error) {
+      card.append(element('p',daily.error,'monitor-warning'));
+      return;
+    }
+    card.append(element('p',(daily.enabled ? 'Running' : 'Paused')+' · Updated '+daily.asOf,'monitor-meta'));
+    const columns=element('div',null,'monitor-strip monitor-daily');
+    for (const entry of daily.entries) {
+      const section=element('section');
+      section.append(element('h4',entry.title));
+      row(section,'Delivery',entry.delivery,entry.level);
+      row(section,'Last test',entry.at);
+      row(section,'Next test',entry.next);
+      row(section,'DMARC · 48h',entry.gap,entry.overdue ? 'warning' : '');
+      if (entry.deadline) row(section,'Oldest deadline',entry.deadline);
+      if (entry.issue) row(section,'Open issue',entry.issue,'warning');
+      row(section,'Last alert',entry.alert);
+      columns.append(section);
+    }
+    card.append(columns,element('p','Submitted means Cloudflare accepted the test. Delivered means Gmail accepted it. We check each test for a matching aggregate reporting period within 48 hours. An open issue can relate to an earlier test.','monitor-note'));
   }
   function mailCoverage(card,columns,data,dns,weeklyStatus) {
     const now=Math.floor(Date.now()/1000);
@@ -353,7 +410,7 @@
     const header=element('tr');
     for (const title of ['Domain','Reports','Messages','Failures']) header.append(element('th',title));
     table.append(header);
-    for (const [key,title] of [['root','Root'],['lab','lab'],['notify','notify.lab']]) {
+    for (const [key,title] of mailDomains) {
       const item=data.inbox[key];
       const line=element('tr'), domain=element('th',title);
       domain.setAttribute('scope','row');
@@ -455,10 +512,10 @@
       case 'Overview': {
         const bottom=element('div',null,'monitor-strip');
         bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
-        target.replaceChildren(alerts(lab,true,snapshot.portfolio?.coverage),portfolioStatus(snapshot.portfolio,view.quickRetryPending),emailSecurityStatus(snapshot.emailSecurity),graph(summary),activity(summary,true),bottom);
+        target.replaceChildren(alerts(lab,true,snapshot.portfolio?.coverage,snapshot.portfolio?.daily),portfolioStatus(snapshot.portfolio,view.quickRetryPending),emailSecurityStatus(snapshot.emailSecurity),graph(summary),activity(summary,true),bottom);
         break;
       }
-      case 'Alerts': target.replaceChildren(alerts(lab,false,snapshot.portfolio?.coverage),deliveryStatus(lab,summary)); break;
+      case 'Alerts': target.replaceChildren(alerts(lab,false,snapshot.portfolio?.coverage,snapshot.portfolio?.daily),deliveryStatus(lab,summary)); break;
       case 'Access': target.replaceChildren(graph(summary),activity(summary)); break;
       case 'Devices':
         revocation=new AbortController();
