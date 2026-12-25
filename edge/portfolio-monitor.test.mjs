@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 const source=readFileSync(new URL('./dashboard.mjs',import.meta.url),'utf8');
-const {portfolioSnapshot}=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {portfolioSnapshot};').toString('base64'));
+const {portfolioSnapshot,cleanWeekly}=await import('data:text/javascript;base64,'+Buffer.from(source+'\nconst WEEK=604800; export {portfolioSnapshot,cleanWeekly};').toString('base64'));
 const run=(id,date,event='schedule',extra={})=>({id,created_at:date,run_attempt:1,workflow_id:466196683,
   path:'.github/workflows/observability.yml',repository:{id:1285636508,private:false},head_repository:{id:1285636508},
   head_branch:'main',event,status:'completed',...extra});
@@ -35,29 +35,28 @@ function fixture(t,runs,jobs) {
 }
 const pub=job('public','SOC v1 public 81 0 0');
 const post=job('postmark','SOC v1 postmark reject review 2');
-test('selects independent newest runs, uses exact attempt and caches only projection',async t=>{
+test('selects only the latest site run, uses exact attempt and caches only site projection',async t=>{
   const calls=fixture(t,[monday,{...tuesday,run_attempt:2}],{12:[post],13:[pub]});
-  const expected={public:{runId:13,at:Date.parse(tuesday.created_at)/1000,status:'pass',passed:81,failed:0,unavailable:0},
-    postmark:{runId:12,at:Date.parse(monday.created_at)/1000,status:'review',policy:'reject',cleanWeeks:2}};
+  const expected={public:{runId:13,at:Date.parse(tuesday.created_at)/1000,status:'pass',passed:81,failed:0,unavailable:0}};
   assert.deepEqual(await portfolioSnapshot(),expected);
   assert.ok(calls.some(url=>url.includes('/13/attempts/2/jobs')));
-  assert.deepEqual(await portfolioSnapshot(),expected); assert.equal(calls.length,3);
+  assert.deepEqual(await portfolioSnapshot(),expected); assert.equal(calls.length,2);
 });
-test('manual runs qualify for postmark',async t=>{
+test('manual site runs cannot supply mail even if they still carry legacy markers',async t=>{
   const nyMonday=run(15,'2026-10-06T02:00:00Z');
   const manual=run(16,'2026-10-07T12:00:00Z','workflow_dispatch');
   fixture(t,[manual,nyMonday],{16:[pub,post]});
-  const result=await portfolioSnapshot(); assert.equal(result.public.runId,16); assert.equal(result.postmark.runId,16);
+  const result=await portfolioSnapshot(); assert.equal(result.public.runId,16); assert.equal(result.postmark,undefined);
 });
 test('newer pending or incomplete runs do not fall back to old successful results',async t=>{
   fixture(t,[monday,{...tuesday,status:'in_progress'}],{12:[post]});
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pending'); assert.equal(result.public.passed,null); assert.equal(result.postmark.status,'review');
+  assert.equal(result.public.status,'pending'); assert.equal(result.public.passed,null); assert.equal(result.postmark,undefined);
 });
 test('rejects malformed and contradictory producer markers and failed successful claims',async t=>{
   fixture(t,[monday],{12:[job('public','SOC v1 public 81 1 0'),job('postmark','SOC v1 postmark reject review 2',{conclusion:'failure'})]});
   const result=await portfolioSnapshot();
-  assert.deepEqual([result.public.status,result.public.passed,result.postmark.status,result.postmark.cleanWeeks],['unavailable',null,'unavailable',null]);
+  assert.deepEqual([result.public.status,result.public.passed],['unavailable',null]);
 });
 test('exhausted transient failures are retryable and not cached as null',async t=>{
   const calls=fixture(t,[monday],{});
@@ -76,7 +75,7 @@ test('retries a transient workflow response once without repeating successful jo
     return goodFetch(url,options);
   };
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark,undefined);
   assert.equal(calls.filter(url=>url.includes('/workflows/')).length,2);
   assert.equal(calls.filter(url=>url.includes('/jobs?')).length,1);
 });
@@ -94,7 +93,7 @@ test('retries a failed body stream and a network failure on individual requests'
     return goodFetch(url,options);
   };
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark,undefined);
   assert.equal(calls.filter(url=>url.includes('/workflows/')).length,2);
   assert.equal(calls.filter(url=>url.includes('/jobs?')).length,2);
 });
@@ -189,43 +188,26 @@ test('diagnostics do not expose provider exceptions or malformed body content',a
   for (const value of sensitive) assert.equal(logs.includes(value),false);
 });
 
-test('malformed jobs for one run do not replace the independent trusted column',async t=>{
-  const calls=fixture(t,[tuesday,monday],{13:[pub],12:{total_count:2,jobs:[post]}});
-  t.mock.method(console,'warn',()=>{});
+test('does not fetch jobs from old Monday or manual runs to obtain mail data',async t=>{
+  const calls=fixture(t,[tuesday,monday],{13:[pub],12:[post]});
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pass'); assert.equal(result.public.runId,13);
-  assert.equal(result.postmark,null); assert.equal(result.retryable,undefined);
-  assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,1);
+  assert.equal(result.public.status,'pass');
+  assert.equal(result.postmark,undefined);
   assert.equal(calls.filter(url=>url.includes('/13/attempts/')).length,1);
+  assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,0);
 });
 
-test('a transient failure of one jobs request preserves the independent valid column',async t=>{
-  fixture(t,[tuesday,monday],{13:[pub],12:[post]});
-  const goodFetch=globalThis.fetch, calls=[];
-  globalThis.fetch=async (url,options)=>{
-    calls.push(url);
-    if (url.includes('/12/attempts/')) throw new TypeError('network failure');
-    return goodFetch(url,options);
-  };
-  const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pass'); assert.equal(result.public.runId,13);
-  assert.notEqual(result.postmark?.status,'review');
-  assert.equal(result.retryable,true);
-  assert.equal(calls.filter(url=>url.includes('/13/attempts/')).length,1);
-  assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,2);
-});
-
-test('ignores a cached v1 null and stores the new result under a versioned key',async t=>{
+test('ignores the old cache with GitHub mail results and stores the new result under a versioned key',async t=>{
   const calls=fixture(t,[monday],{12:[pub,post]});
   const keys=[];
   globalThis.caches={default:{match:async key=>{
     keys.push(String(key));
-    return String(key).includes('/v1/') ? Response.json(null) : undefined;
+    return String(key).includes('/v2/') ? Response.json({postmark:{status:'review'}}) : undefined;
   },put:async (key)=>{keys.push(String(key));}}};
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'pass'); assert.equal(result.postmark.status,'review');
+  assert.equal(result.public.status,'pass'); assert.equal(result.postmark,undefined);
   assert.ok(calls.length>0);
-  assert.ok(keys.length>=2); assert.ok(keys.every(key=>!key.includes('/v1/')));
+  assert.ok(keys.length>=2); assert.ok(keys.every(key=>key.endsWith('/v3/site')));
 });
 
 test('invalid trusted metadata does not select an older success',async t=>{
@@ -238,33 +220,50 @@ test('job identity, failed markers and pre-contract jobs never produce a success
   fixture(t,[monday],{12:[job('public','SOC v1 public 81 0 0',{run_attempt:2}),
     job('postmark','SOC v1 postmark reject review 2',{steps:[{name:'SOC v1 postmark reject review 2',status:'completed',conclusion:'failure'}]})]});
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'unavailable'); assert.equal(result.postmark.status,'unavailable');
+  assert.equal(result.public.status,'unavailable'); assert.equal(result.postmark,undefined);
 });
 test('missing producer steps do not manufacture a previous result',async t=>{
   fixture(t,[monday],{12:[job('public','old health check'),job('postmark','old dmarc check')]});
   const result=await portfolioSnapshot();
-  assert.equal(result.public.status,'unavailable'); assert.equal(result.postmark.policy,'unavailable');
+  assert.equal(result.public.status,'unavailable'); assert.equal(result.postmark,undefined);
 });
 
 test('failed jobs expose successful contract steps and contradictory success states are rejected',async t=>{
   fixture(t,[monday],{12:[job('public','SOC v1 public 79 1 1',{conclusion:'failure'}),
     job('postmark','SOC v1 postmark quarantine investigate 0',{conclusion:'failure'})]});
   const result=await portfolioSnapshot();
-  assert.deepEqual([result.public.status,result.public.failed,result.postmark.status,result.postmark.policy],['fail',1,'investigate','quarantine']);
+  assert.deepEqual([result.public.status,result.public.failed,result.postmark],['fail',1,undefined]);
 });
-test('review requires a known policy and two clean weeks',async t=>{
-  fixture(t,[monday],{12:[pub,job('postmark','SOC v1 postmark unavailable review 2')]});
-  assert.equal((await portfolioSnapshot()).postmark.status,'unavailable');
+test('weekly summary requires exact fields, times, policy and matching outcomes',()=>{
+  const periodEnd=Date.parse('2026-12-21T00:00:00Z')/1000;
+  const at=periodEnd+14*3600+17*60;
+  const report={version:1,at,periodEnd,sourceAt:at-10,status:'insufficient',policy:'none',cleanWeeks:0};
+  for (const [status,cleanWeeks] of [['review',2],['investigate',0],['insufficient',0],['insufficient',1]]) {
+    const input={...report,status,cleanWeeks};
+    assert.deepEqual(cleanWeekly(input,at),input);
+  }
+  for (const change of [{extra:'forbidden'},{runId:2},{version:2},{policy:'unknown'},{at:at-1},{at:at+1},
+    {sourceAt:periodEnd-1},{sourceAt:at+1},{sourceAt:at-0.5},{status:'pass'},{status:'review',cleanWeeks:1},
+    {status:'investigate',cleanWeeks:1},{periodEnd:periodEnd-1},{periodEnd:periodEnd-86400},
+    {cleanWeeks:2},{cleanWeeks:null},{cleanWeeks:-1}]) {
+    assert.throws(()=>cleanWeekly({...report,...change},at));
+  }
+  const late=at+2*86400;
+  assert.throws(()=>cleanWeekly({...report,at:late},late));
+  assert.throws(()=>cleanWeekly({...report,at:periodEnd+604800,sourceAt:periodEnd+604800},periodEnd+604800));
+  assert.throws(()=>cleanWeekly(report,at+604800));
+  assert.deepEqual(cleanWeekly(report,at+604799),report);
+});
+test('weekly boundary uses Monday New York time across the DST change',()=>{
+  const periodEnd=Date.parse('2026-10-26T00:00:00Z')/1000;
+  const at=periodEnd+13*3600+17*60;
+  const report={version:1,at,periodEnd,sourceAt:at-100,status:'review',policy:'quarantine',cleanWeeks:2};
+  assert.throws(()=>cleanWeekly({...report,at:at-1},at));
+  assert.deepEqual(cleanWeekly(report,at),report);
+  assert.deepEqual(cleanWeekly(report,at+604800+3599),report);
+  assert.throws(()=>cleanWeekly(report,at+604800+3600));
 });
 
-test('Monday in New York qualifies even when the UTC date is Tuesday',async t=>{
-  const nyMonday=run(15,'2026-10-06T02:00:00Z');
-  fixture(t,[tuesday,nyMonday],{13:[pub],15:[post]});
-  const result=await portfolioSnapshot();
-  assert.equal(result.public.runId,13);
-  assert.equal(result.postmark.runId,15);
-  assert.equal(result.postmark.status,'review');
-});
 test('partial job pages fail closed',async t=>{
   fixture(t,[monday],{12:{total_count:3,jobs:[pub,post]}});
   assert.equal(await portfolioSnapshot(),null);
@@ -276,7 +275,7 @@ test('duplicate contract markers fail closed',async t=>{
   const result=await portfolioSnapshot();
   assert.equal(result.public.status,'unavailable');
   assert.equal(result.public.passed,null);
-  assert.equal(result.postmark.status,'review');
+  assert.equal(result.postmark,undefined);
 });
 
 test('jobs without a valid total count fail closed',async t=>{
@@ -316,5 +315,5 @@ test('accepts GitHub JSON with a UTF-8 charset',async t=>{
   fixture(t,[],{});
   globalThis.fetch=async()=>new Response(JSON.stringify({workflow_runs:[]}),{
     status:200,headers:{'Content-Type':'application/json; charset=utf-8'}});
-  assert.deepEqual(await portfolioSnapshot(),{public:null,postmark:null});
+  assert.deepEqual(await portfolioSnapshot(),{public:null});
 });

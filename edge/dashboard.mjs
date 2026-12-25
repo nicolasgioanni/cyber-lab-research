@@ -64,14 +64,14 @@ async function homeSnapshot(env,mode,now) {
 
 // Only the authorized production owner route can call the private guard.
 // Project an exact, bounded contract; never pass provider fields through to the browser.
+const guardKeys=(value,expected)=>value && typeof value==='object' && !Array.isArray(value) &&
+  Object.keys(value).length===expected.length && expected.every(key=>Object.hasOwn(value,key));
 function cleanEmailSecurity(data,now) {
-  const keys=(value,expected)=>value && typeof value==='object' && !Array.isArray(value) &&
-    Object.keys(value).length===expected.length && expected.every(key=>Object.hasOwn(value,key));
   const time=value=>Number.isSafeInteger(value) && value>0 && value<=now;
   const nullableCount=(value,max)=>value===null || (Number.isSafeInteger(value) && value>=0 && value<=max);
   const fields=['version','asOf','armed','policy','spf','dkim','cleanWeeks','verifiedPaths','failures',
     'rollbackReady','nextReview','state','incidents'];
-  if (!keys(data,fields) || data.version!==1 || !time(data.asOf) || now-data.asOf>2700 ||
+  if (!guardKeys(data,fields) || data.version!==1 || !time(data.asOf) || now-data.asOf>2700 ||
       typeof data.armed!=='boolean' || !['none','quarantine','reject','unknown'].includes(data.policy) ||
       !['pass','fail','unknown'].includes(data.spf) || !['pass','fail','unknown'].includes(data.dkim) ||
       !nullableCount(data.cleanWeeks,2) || !nullableCount(data.verifiedPaths,6) || !nullableCount(data.failures,9999) ||
@@ -79,14 +79,40 @@ function cleanEmailSecurity(data,now) {
         (Number.isSafeInteger(data.nextReview) && data.nextReview>0 && data.nextReview<=8640000000000)) ||
       !['observing','blocked','ready','promoted','rolled_back','locked','error'].includes(data.state) ||
       !Array.isArray(data.incidents) || data.incidents.length>5 || data.incidents.some(incident=>
-        !keys(incident,['at','kind']) || !time(incident.at) ||
+        !guardKeys(incident,['at','kind']) || !time(incident.at) ||
         !['auth_loss','delivery_failure','operator','rollback'].includes(incident.kind))) throw Error('Invalid guard status');
   return {version:1,asOf:data.asOf,armed:data.armed,policy:data.policy,spf:data.spf,dkim:data.dkim,
     cleanWeeks:data.cleanWeeks,verifiedPaths:data.verifiedPaths,failures:data.failures,
     rollbackReady:data.rollbackReady,nextReview:data.nextReview,state:data.state,
     incidents:data.incidents.map(({at,kind})=>({at,kind}))};
 }
-async function emailSecuritySnapshot(env,mode,now,origin) {
+// Monday's 09:17 New York report covers two complete weeks ending at midnight UTC.
+// Calculate the opening time for the actual Monday to account for daylight saving.
+function weeklyOpens(monday) {
+  const hour=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hourCycle:'h23',hour:'2-digit'})
+    .format(new Date((monday+14*3600)*1000));
+  if (hour!=='09' && hour!=='10') throw Error('Invalid weekly schedule');
+  return monday+(hour==='09' ? 14 : 13)*3600+17*60;
+}
+function cleanWeekly(data,now) {
+  const fields=['version','at','periodEnd','sourceAt','policy','status','cleanWeeks'];
+  if (!guardKeys(data,fields)) throw Error('Invalid weekly summary');
+  const {version,at,periodEnd,sourceAt,policy,status,cleanWeeks}=data;
+  if (version!==1 || ![at,periodEnd,sourceAt].every(v=>Number.isSafeInteger(v) && v>0 && v<=now) ||
+      now-at>8*86400 || sourceAt<periodEnd || sourceAt>at || at-sourceAt>86400 || periodEnd%86400!==0 ||
+      new Date(periodEnd*1000).getUTCDay()!==1 || at<weeklyOpens(periodEnd) || at>=periodEnd+WEEK ||
+      now>=weeklyOpens(periodEnd+WEEK) || !['none','quarantine','reject'].includes(policy) ||
+      !(status==='review' && cleanWeeks===2 || status==='investigate' && cleanWeeks===0 ||
+        status==='insufficient' && [0,1].includes(cleanWeeks))) throw Error('Invalid weekly summary');
+  return {version,at,periodEnd,sourceAt,policy,status,cleanWeeks};
+}
+function emailSecuritySnapshot(env,mode,now,origin) {
+  return guardSnapshot(env,mode,origin,'https://guard.internal/v1/status',cleanEmailSecurity);
+}
+function weeklySnapshot(env,mode,origin) {
+  return guardSnapshot(env,mode,origin,'https://guard.internal/v1/weekly',cleanWeekly);
+}
+async function guardSnapshot(env,mode,origin,url,validate) {
   const eligible=OWNER_PORTAL ? origin==='https://owner.lab.nicolasmgioanni.dev' && mode==='enforced' :
     origin==='https://lab.nicolasmgioanni.dev' && ['staged','enforced'].includes(mode);
   if (!eligible || env.LAB_DMARC_GUARD_ENV!=='production' || !env.LAB_DMARC_GUARD) return null;
@@ -94,9 +120,9 @@ async function emailSecuritySnapshot(env,mode,now,origin) {
   let timer;
   try {
     return await Promise.race([(async()=>{
-      const result=await env.LAB_DMARC_GUARD.fetch('https://guard.internal/v1/status',{
+      const result=await env.LAB_DMARC_GUARD.fetch(url,{
         method:'GET',redirect:'manual',signal:controller.signal});
-      if (!result.ok || result.redirected || !/^application\/json(?:\s*;|$)/i.test(result.headers.get('content-type') || '') || !result.body) throw Error();
+      if (result.status!==200 || result.redirected || !/^application\/json(?:\s*;|$)/i.test(result.headers.get('content-type') || '') || !result.body) throw Error();
       const reader=result.body.getReader(),chunks=[];
       let size=0;
       for (;;) {
@@ -106,7 +132,7 @@ async function emailSecuritySnapshot(env,mode,now,origin) {
         if (size>8192) { await reader.cancel(); throw Error(); }
         chunks.push(value);
       }
-      return cleanEmailSecurity(JSON.parse(await new Blob(chunks).text()),Math.floor(Date.now()/1000));
+      return validate(JSON.parse(await new Blob(chunks).text()),Math.floor(Date.now()/1000));
     })(),new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort(); reject(Error('Guard timeout'));},2500);})]);
   } catch { return null; }
   finally { clearTimeout(timer); controller.abort(); }
@@ -117,8 +143,13 @@ async function ownerMonitor(request,env,ownerArgs) {
   if (request.method==='HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
   const db=env.LAB_EVENTS;
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
-  const [lab,home,portfolio,emailSecurity]=await Promise.all([labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(),
-    emailSecuritySnapshot(env,state.mode,state.now,new URL(request.url).origin)]);
+  const origin=new URL(request.url).origin;
+  const [lab,home,site,emailSecurity,postmark]=await Promise.all([
+    labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(),
+    emailSecuritySnapshot(env,state.mode,state.now,origin),weeklySnapshot(env,state.mode,origin)]);
+  // Join only inside this owner request. No weekly data enters the public site cache.
+  const portfolio={public:site?.public ?? null,postmark};
+  if (site?.retryable) portfolio.retryable=true;
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
   return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});
 }
@@ -126,7 +157,7 @@ async function ownerMonitor(request,env,ownerArgs) {
 // The dashboard consumes only a small, public producer contract. The cache contains
 // the projected result, never GitHub's response or any owner request information.
 const PORTFOLIO_API='https://api.github.com/repos/nicolasgioanni/Smart-Porfolio';
-const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v2/summary';
+const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v3/site';
 const PORTFOLIO_WORKFLOW=466196683, PORTFOLIO_REPO=1285636508;
 
 // Distinguish transport failures from invalid or untrusted producer responses.
@@ -203,41 +234,27 @@ function portfolioRun(run) {
     run.repository?.private===false && run.head_repository?.id===PORTFOLIO_REPO &&
     run.head_branch==='main' && ['schedule','workflow_dispatch'].includes(run.event);
 }
-function portfolioMonday(run) {
-  return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short'}).format(new Date(run.created_at))==='Mon';
-}
-function portfolioResult(run,jobs,kind) {
+function portfolioResult(run,jobs) {
   const base={runId:run.id,at:Date.parse(run.created_at)/1000};
   const pending=run.status!=='completed';
-  const fallback=kind==='public' ? {...base,status:pending?'pending':'unavailable',passed:null,failed:null,unavailable:null} :
-    {...base,status:pending?'pending':'unavailable',policy:'unavailable',cleanWeeks:null};
+  const fallback={...base,status:pending?'pending':'unavailable',passed:null,failed:null,unavailable:null};
   if (pending || !jobs || !Array.isArray(jobs.jobs)) return fallback;
-  const matches=jobs.jobs.filter(job=>job.name===kind);
+  const matches=jobs.jobs.filter(job=>job.name==='public');
   if (matches.length!==1 || !Array.isArray(matches[0].steps)) return fallback;
   const job=matches[0];
-  const prefix='SOC v1 '+kind+' ';
+  const prefix='SOC v1 public ';
   const steps=job.steps.filter(step=>typeof step.name==='string' && step.name.startsWith(prefix));
   if (steps.length!==1 || job.run_id!==run.id || job.run_attempt!==run.run_attempt ||
       job.status!=='completed' || !['success','failure'].includes(job.conclusion) ||
       steps[0].status!=='completed' || steps[0].conclusion!=='success') return fallback;
   const step=steps[0];
-  if (kind==='public') {
-    const match=/^SOC v1 public (0|[1-9]\d*) (0|[1-9]\d*) (0|[1-9]\d*)$/.exec(step.name);
-    if (!match) return fallback;
-    const [passed,failed,unavailable]=match.slice(1).map(Number);
-    if (![passed,failed,unavailable].every(Number.isSafeInteger) || passed+failed+unavailable!==81) return fallback;
-    const status=failed?'fail':unavailable?'unavailable':'pass';
-    if (job.conclusion!==(status==='pass'?'success':'failure')) return fallback;
-    return {...base,status,passed,failed,unavailable};
-  }
-  const match=/^SOC v1 postmark (none|quarantine|reject|unavailable) (unconfigured|unavailable|insufficient|investigate|review) ([0-2])$/.exec(step.name);
+  const match=/^SOC v1 public (0|[1-9]\d*) (0|[1-9]\d*) (0|[1-9]\d*)$/.exec(step.name);
   if (!match) return fallback;
-  const [,policy,status,weeks]=match;
-  const successful=['review','insufficient'].includes(status);
-  if (job.conclusion!==(successful?'success':'failure') ||
-      (status==='review' && (policy==='unavailable' || weeks!=='2')) ||
-      (status==='insufficient' && (policy==='unavailable' || weeks==='2'))) return fallback;
-  return {...base,status,policy,cleanWeeks:Number(weeks)};
+  const [passed,failed,unavailable]=match.slice(1).map(Number);
+  if (![passed,failed,unavailable].every(Number.isSafeInteger) || passed+failed+unavailable!==81) return fallback;
+  const status=failed?'fail':unavailable?'unavailable':'pass';
+  if (job.conclusion!==(status==='pass'?'success':'failure')) return fallback;
+  return {...base,status,passed,failed,unavailable};
 }
 async function portfolioSnapshot() {
   const cache=globalThis.caches?.default;
@@ -253,26 +270,17 @@ async function portfolioSnapshot() {
     const candidates=data.workflow_runs.filter(run=>['schedule','workflow_dispatch'].includes(run.event));
     if (candidates.some(run=>!portfolioRun(run))) { portfolioDiagnostic('list',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION; }
     const runs=candidates.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at) || b.id-a.id);
-    const publicRun=runs[0], postmarkRun=runs.find(run=>run.event==='workflow_dispatch' || portfolioMonday(run));
-    const selected=[...new Map([publicRun,postmarkRun].filter(Boolean).map(run=>[run.id,run])).values()];
-    const jobs=new Map(await Promise.all(selected.filter(run=>run.status==='completed').map(async run=>{
-      try {
-        const value=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',context,'jobs');
-        if (!Array.isArray(value.jobs) || !Number.isSafeInteger(value.total_count) || value.total_count!==value.jobs.length) {
-          portfolioDiagnostic('jobs',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION;
-        }
-        return [run.id,value];
-      } catch (error) {
-        if (portfolioTemporary(error)) retryable=true;
-        return [run.id,null];
+    const run=runs[0];
+    let jobs;
+    if (run?.status==='completed') {
+      jobs=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',context,'jobs');
+      if (!Array.isArray(jobs.jobs) || !Number.isSafeInteger(jobs.total_count) || jobs.total_count!==jobs.jobs.length) {
+        portfolioDiagnostic('jobs',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION;
       }
-    })));
-    // Each selected run is independent; a failed or invalid jobs page cannot supply that column.
-    const project=(run,kind)=>run && (run.status!=='completed' || jobs.get(run.id)) ? portfolioResult(run,jobs.get(run.id),kind) : null;
-    result={public:project(publicRun,'public'),postmark:project(postmarkRun,'postmark')};
-    if (selected.length && !result.public && !result.postmark) result=null;
+    }
+    result={public:run ? portfolioResult(run,jobs) : null};
   } catch (error) { retryable=portfolioTemporary(error); }
-  if (retryable && !context.backoff) return {...(result || {public:null,postmark:null}),retryable:true};
+  if (retryable && !context.backoff) return {public:null,retryable:true};
   try {
     if (cache) await cache.put(PORTFOLIO_CACHE,Response.json(result,{headers:{'Cache-Control':'public, max-age='+
       (context.backoff || (result?'600':'60'))}}));

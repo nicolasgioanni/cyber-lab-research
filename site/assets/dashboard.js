@@ -253,16 +253,19 @@
     const mailFreshness=freshness(mail?.at,8*86400);
     const mailColumn=element('section');
     mailColumn.append(element('h3','DMARC reporting'));
-    row(mailColumn,'Next step',mailFreshness==='Stale' ? 'Hold · stale' : mailFreshness==='Unknown' ? (quickRetryPending && mail===null ? 'Retrying…' : 'Hold · no current report') :
-      status(mail?.status,{unconfigured:'Hold · not configured',unavailable:'Hold · unavailable',
-        insufficient:'Hold · insufficient data',investigate:'Investigate',review:'Review',pending:'Hold · pending'}),
+    row(mailColumn,'Source','Cloudflare · Weekly');
+    row(mailColumn,'Next step',mailFreshness==='Stale' ? 'Hold · stale' : mailFreshness==='Unknown' ? 'Hold · no current report' :
+      status(mail?.status,{insufficient:'Hold · insufficient data',investigate:'Investigate',review:'Review'}),
       mailFreshness==='Current' && mail?.status==='investigate' ? 'critical' :
         mailFreshness==='Current' && mail?.status==='review' ? 'warning' : '');
     row(mailColumn,'Clean weeks',knownCount(mail?.cleanWeeks) ? count(mail.cleanWeeks)+' / 2' : 'Unavailable');
-    row(mailColumn,'Policy',status(mail?.policy,{none:'None · monitor only',quarantine:'Quarantine',reject:'Reject',unavailable:'Unavailable'}));
+    row(mailColumn,'Policy',status(mail?.policy,{none:'None · monitor only',quarantine:'Quarantine',reject:'Reject'}));
+    const date=at=>time(at).slice(0,10);
+    row(mailColumn,'Period (UTC)',validTime(mail?.periodEnd) && mail.periodEnd>14*86400 ?
+      date(mail.periodEnd-14*86400)+' – '+date(mail.periodEnd-86400) : 'Unavailable');
     row(mailColumn,'Freshness',mailFreshness);
-    row(mailColumn,'Checked',validTime(mail?.at) ? time(mail.at) : 'Unknown');
-    runLink(mailColumn,mail?.runId,'View DMARC report run','portfolio-mail-run');
+    row(mailColumn,'Data collected',validTime(mail?.sourceAt) ? time(mail.sourceAt) : 'Unknown');
+    row(mailColumn,'Reported',validTime(mail?.at) ? time(mail.at) : 'Unknown');
     columns.append(siteColumn,mailColumn);
     card.append(columns);
     return card;
@@ -409,7 +412,7 @@
         if (!view.portfolioChecked) {
           view.portfolioChecked=true;
           const portfolio=snapshot.portfolio;
-          quickRetry=portfolio?.retryable===true && (portfolio.public===null || portfolio.postmark===null);
+          quickRetry=portfolio?.retryable===true && portfolio.public===null;
         }
         view.quickRetryPending=quickRetry;
         view.snapshot=snapshot;

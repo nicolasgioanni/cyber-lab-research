@@ -26,14 +26,13 @@ function dashboard() {
 }
 const links=node=>[...(node.tag==='a' ? [node] : []),...node.children.flatMap(links)];
 
-test('portfolio health shows separate current results and fixed run links',()=>{
+test('portfolio health labels Cloudflare weekly coverage and links only the GitHub site run',()=>{
   const card=dashboard().render({public:{runId:123,at:now-20,status:'pass',passed:9,failed:0,unavailable:0},
-    postmark:{runId:456,at:now-30,status:'review',policy:'none',cleanWeeks:2}});
+    postmark:{runId:456,at:now-30,sourceAt:now-60,periodEnd:Date.parse('2027-01-11T00:00:00Z')/1000,status:'review',policy:'none',cleanWeeks:2}});
   assert.match(card.textContent,/Site checks.*Passed.*9 passed · 0 failed · 0 unavailable.*Current/s);
-  assert.match(card.textContent,/DMARC reporting.*Review.*2 \/ 2.*None.*Current/s);
+  assert.match(card.textContent,/DMARC reporting.*Cloudflare · Weekly.*Review.*2 \/ 2.*None.*2026-12-28 – 2027-01-10.*Current.*Data collected.*Reported/s);
   assert.deepEqual(links(card).map(link=>link.href),[
-    'https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/123',
-    'https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/456']);
+    'https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/123']);
 });
 
 test('missing and stale reports remain distinct from current data',()=>{
