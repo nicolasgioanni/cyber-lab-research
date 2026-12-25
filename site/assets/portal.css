@@ -459,6 +459,9 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 .monitor-card td { font: .8rem/1.4 var(--monitor-mono); }
 .monitor-card :is(th,td):not(:first-child) { padding-left: .55rem; text-align: right; }
 .monitor-card .monitor-dmarc-counts { table-layout: fixed; }
+.monitor-dmarc-counts th:first-child { width: 34%; }
+.monitor-dmarc-counts .monitor-policy { display: block; font-size: .78rem; line-height: 1.45; margin-top: .2rem; }
+.monitor-dmarc-counts .monitor-policy:not(.monitor-warning) { color: var(--color-muted); }
 .monitor-dmarc-counts th[scope="row"] { font-weight: normal; color: var(--color-ink-strong); }
 
 @media (max-width: 860px) {
@@ -480,7 +483,8 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
   .monitor-banner strong { flex-basis: 100%; order: 1; }
   .monitor-banner h2 { order: 1; }
   .monitor-card td { font-size: .73rem; }
-  .monitor-dmarc-counts th { font-size: .75rem; }
+  .monitor-dmarc-counts th { font-size: .75rem; overflow-wrap: anywhere; }
+  .monitor-dmarc-counts .monitor-policy { font-size: .7rem; }
   .monitor-value { max-width: 65%; }
 }
 @media (max-width: 380px) {

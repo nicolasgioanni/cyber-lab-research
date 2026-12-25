@@ -171,6 +171,59 @@ async function guardSnapshot(env,mode,origin,url,validate) {
   finally { clearTimeout(timer); controller.abort(); }
 }
 
+// Independent public DNS observations on the signed owner path only. No request
+// headers, account identifiers or destination addresses enter these queries.
+const reportingDomains=[['root','_dmarc','none'],['lab','_dmarc.lab','reject'],['notify','_dmarc.notify.lab','reject']];
+const reportingResolvers=['https://cloudflare-dns.com/dns-query','https://dns.google/resolve'];
+let lastReportingCheck;
+async function publicPolicy(resolver,name,expected,signal) {
+  try {
+    const res=await fetch(resolver+'?name='+name+'&type=16',{method:'GET',redirect:'manual',
+      headers:{Accept:'application/dns-json'},signal});
+    if (res.status!==200 || res.redirected || !res.body ||
+        !/^application\/(?:dns-)?json(?:\s*;|$)/i.test(res.headers.get('content-type')||'')) return null;
+    const reader=res.body.getReader(), chunks=[];
+    let bytes=0;
+    for (;;) {
+      const {done,value}=await reader.read();
+      if (done) break;
+      bytes+=value.length;
+      if (bytes>8192) { await reader.cancel(); return null; }
+      chunks.push(value);
+    }
+    const data=JSON.parse(await new Blob(chunks).text());
+    if (data.TC!==false || ![0,3].includes(data.Status) || data.Question?.length!==1 ||
+        data.Question[0].type!==16 || data.Question[0].name?.toLowerCase().replace(/\.$/,'')!==name) return null;
+    if (data.Status===3 || !data.Answer?.length) return false;
+    if (!Array.isArray(data.Answer) || data.Answer.length!==1) return false;
+    const record=data.Answer[0];
+    if (record.type!==16 || record.name?.toLowerCase().replace(/\.$/,'')!==name) return false;
+    return record.data===expected || record.data==='"'+expected+'"';
+  } catch { return null; }
+}
+async function reportingDns() {
+  const at=Math.floor(Date.now()/1000);
+  if (lastReportingCheck && at>=lastReportingCheck.at && at-lastReportingCheck.at<60) return lastReportingCheck;
+  const controller=new AbortController();
+  let timer;
+  try {
+    const rows=await Promise.race([
+      Promise.all(reportingDomains.map(async ([key,label,policy])=>{
+        const expected='v=DMARC1; p='+policy+'; rua=mailto:dmarc-reports@check.nicolasmgioanni.dev;';
+        const results=await Promise.all(reportingResolvers.map(resolver=>
+          publicPolicy(resolver,label+'.nicolasmgioanni.dev',expected,controller.signal)));
+        const verdict=results.every(v=>v===true) ? policy : results.every(v=>v===false) ? 'mismatch' : 'unknown';
+        return [key,verdict];
+      })),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('DNS deadline')),1800);})
+    ]);
+    // Only fixed labels and the observation time are retained in memory.
+    lastReportingCheck={at,...Object.fromEntries(rows)};
+    return lastReportingCheck;
+  } catch { return null; }
+  finally { clearTimeout(timer); controller.abort(); }
+}
+
 async function ownerMonitor(request,env,ownerArgs) {
   if (new URL(request.url).search) return reviewJson({error:'Invalid dashboard request.'},400);
   if (request.method==='HEAD') return response(null,200,{'Vary':'Cookie','Content-Type':'application/json'});
@@ -183,6 +236,7 @@ async function ownerMonitor(request,env,ownerArgs) {
     coverageSnapshot(env,state.mode,origin)]);
   // Join only inside this owner request. No mail data enters the public site cache.
   const portfolio={public:site?.public ?? null,postmark,coverage};
+  if (coverage) portfolio.reportingDns=await reportingDns();
   if (site?.retryable) portfolio.retryable=true;
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
   return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});
