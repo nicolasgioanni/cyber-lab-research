@@ -1408,7 +1408,9 @@ test('production Pages signed owner alone can read guard status through normal s
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
   assert.deepEqual(data.emailSecurity,status);
-  assert.deepEqual(data.portfolio,{public:null,retryable:true,postmark:weekly,coverage});
+  const {reportingDns,...portfolio}=data.portfolio;
+  assert.deepEqual(portfolio,{public:null,retryable:true,postmark:weekly,coverage});
+  assert.deepEqual([reportingDns.root,reportingDns.lab,reportingDns.notify],['unknown','unknown','unknown']);
   assert.equal(calls,3);
   const preview=await call(e,path,{cookie:owner.cookie,otherHost:'https://preview.pages.dev'});
   assert.notEqual(preview.status,200);
@@ -1426,6 +1428,7 @@ test('production Pages signed owner alone can read guard status through normal s
     Response.json(url.endsWith('/weekly') ? weekly : status);
   const independent=await (await browserCall(e,owner,path)).json();
   assert.equal(independent.portfolio.coverage,null);
+  assert.equal(Object.hasOwn(independent.portfolio,'reportingDns'),false);
   assert.deepEqual(independent.portfolio.postmark,weekly);
   assert.deepEqual(independent.emailSecurity,status);
   delete e.LAB_DMARC_GUARD;

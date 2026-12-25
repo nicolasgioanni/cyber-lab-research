@@ -277,10 +277,10 @@
     row(mailColumn,'Reported',validTime(mail?.at) ? time(mail.at) : 'Unknown');
     columns.append(siteColumn,mailColumn);
     card.append(columns);
-    mailCoverage(card,columns,portfolio?.coverage,mailFreshness==='Current' ? mail.status : null);
+    mailCoverage(card,columns,portfolio?.coverage,portfolio?.reportingDns,mailFreshness==='Current' ? mail.status : null);
     return card;
   }
-  function mailCoverage(card,columns,data,weeklyStatus) {
+  function mailCoverage(card,columns,data,dns,weeklyStatus) {
     const now=Math.floor(Date.now()/1000);
     const valid=t=>Number.isSafeInteger(t) && t>0 && t<=now;
     const format=t=>valid(t) ? time(t) : 'Unavailable';
@@ -324,6 +324,8 @@
     columns.append(source,delivery);
 
     card.append(element('h3','Other domains · Last 14 days'));
+    const currentDns=valid(dns?.at) && now-dns.at<300;
+    if (currentDns) card.append(element('p','Reporting DNS lookup at '+format(dns.at)+' with Cloudflare and Google.','monitor-note'));
     if (!data.inbox) {
       card.append(element('p','Domain counts unavailable.','monitor-warning'));
       return;
@@ -337,11 +339,16 @@
       const item=data.inbox[key];
       const line=element('tr'), domain=element('th',title);
       domain.setAttribute('scope','row');
+      const result=currentDns ? dns[key] : null;
+      const verified=result===(key==='root' ? 'none' : 'reject');
+      const policy=verified ? (result==='none' ? 'Monitor' : 'Reject')+' · Reporting on' :
+        result==='mismatch' ? 'Check reporting DNS' : 'DNS unconfirmed';
+      domain.append(element('small',policy,verified ? 'monitor-policy' : 'monitor-policy monitor-warning'));
       line.append(domain,element('td',count(item?.reports)),element('td',count(item?.messages)),
         element('td',count(item?.failures),item?.failures>0 ? 'monitor-warning' : ''));
       table.append(line);
     }
-    card.append(table,element('p','These domain totals are separate from the portfolio sender’s weekly score.','monitor-note'));
+    card.append(table,element('p','DNS status covers the policy and reporting address. These counts reflect reports received here and do not affect the portfolio sender’s weekly score.','monitor-note'));
   }
   function emailSecurityStatus(data) {
     const card=panel('Email security');

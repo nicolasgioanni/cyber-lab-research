@@ -66,7 +66,7 @@ test('live status separates test delivery, history and other domains from the we
   const card=ui.render({postmark:report,coverage:live});
   assert.match(card.textContent,/0 \/ 2.*Postmark coverage.*No reports yet.*Building · 0 \/ 2 full weeks.*Retained reports 0/s);
   assert.match(card.textContent,/Gmail test Delivered.*Awaiting reports.*Last gap alert None recorded/s);
-  assert.match(card.textContent,/Last 14 days.*Root 7 8 3.*lab 0 0 0.*notify.lab 5 12 0/s);
+  assert.match(card.textContent,/Last 14 days.*RootDNS unconfirmed 7 8 3.*labDNS unconfirmed 0 0 0.*notify.labDNS unconfirmed 5 12 0/s);
   assert.equal(ui.requests,0);
   assert.equal(links(card).length,0);
   const show=patch=>ui.render({postmark:report,coverage:{...live,reports:2,eligibleWeeks:2,...patch}}).textContent;
@@ -80,13 +80,13 @@ test('unavailable or stale mail evidence cannot look like a clean or zero report
   const show=patch=>dashboard().render({postmark:report,coverage:{...live,...patch}}).textContent;
   const expired=show({asOf:now-2701});
   assert.match(expired,/Hold · insufficient data.*Live mail coverage unavailable/s);
-  assert.doesNotMatch(expired,/No reports yet|Root 7|Delivered/);
+  assert.doesNotMatch(expired,/No reports yet|Root|Delivered/);
   const stale=show({collected:now-86401,gap:'covered'});
-  assert.match(stale,/Collection stale.*History Unavailable.*Retained reports Unavailable.*Delivered.*Report window Unavailable.*Root 7/s);
+  assert.match(stale,/Collection stale.*History Unavailable.*Retained reports Unavailable.*Delivered.*Report window Unavailable.*RootDNS unconfirmed 7/s);
   assert.doesNotMatch(stale,/No reports yet|Covered/);
   const partial=show({collected:null,since:null,reports:null,external:'<img>',inbox:null});
   assert.match(partial,/Collection Unavailable.*Retained reports Unavailable.*Gmail test Unavailable.*Domain counts unavailable/s);
-  assert.doesNotMatch(partial,/No reports yet|<img>|Root 0/);
+  assert.doesNotMatch(partial,/No reports yet|<img>|Root/);
   assert.match(show({collected:now-86400}),/No reports yet/);
 });
 
@@ -253,4 +253,49 @@ test('email security shows guard posture and review evidence without promising p
   assert.doesNotMatch(unavailable,/Unavailable \/ [26]/);
   assert.match(render({...data,asOf:now-2701}).textContent,/Status unavailable/);
   assert.doesNotMatch(render({...data,state:'<img>',policy:'<img>',incidents:[{at:now,kind:'<img>'}]}).textContent,/<img>/);
+});
+
+test('the DNS label is independent of the inbox count and never trusts stale or unexpected policy data',()=>{
+  const show=patch=>dashboard().render({coverage:live,reportingDns:{at:now,root:'none',lab:'reject',notify:'reject',...patch}}).textContent;
+  assert.match(show({}),/RootMonitor · Reporting on 7 8 3.*labReject · Reporting on 0 0 0.*notify.labReject · Reporting on 5 12 0/s);
+  assert.doesNotMatch(show({at:now-300}),/Reporting on/);
+  assert.doesNotMatch(show({at:now+1}),/Reporting on/);
+  assert.match(show({lab:'none',root:'mismatch'}),/RootCheck reporting DNS.*labDNS unconfirmed/s);
+  assert.doesNotMatch(show({root:'<invalid>'}),/<invalid>/);
+});
+
+test('the owner DNS check compares fixed records on both resolvers and returns no raw data',async()=>{
+  const server=readFileSync(new URL('./dashboard.mjs',import.meta.url),'utf8');
+  async function run(change=(body)=>body) {
+    const calls=[];
+    const reader={AbortController,Blob,setTimeout,clearTimeout,fetch:async(url,options)=>{
+      const {origin,searchParams}=new URL(url), name=searchParams.get('name');
+      calls.push({origin,name,options});
+      const policy=name==='_dmarc.nicolasmgioanni.dev'?'none':'reject';
+      const raw='v=DMARC1; p='+policy+'; rua=mailto:dmarc-reports@check.nicolasmgioanni.dev;';
+      const record={name:name+'.',type:16,data:origin.includes('google') ? raw : '"'+raw+'"'};
+      const body={Status:0,TC:false,Question:[{name,type:16}],Answer:[record]};
+      const altered=change(body,origin);
+      return altered instanceof Response ? altered : Response.json(altered);
+    }};
+    const data=await runInNewContext(server+'; (async()=>{await reportingDns();return reportingDns()})()',reader);
+    assert.equal(calls.length,6);
+    assert.equal(new Set(calls.map(c=>c.origin+c.name)).size,6);
+    for(const {origin,name,options} of calls){
+      assert.ok(['https://cloudflare-dns.com','https://dns.google'].includes(origin));
+      assert.match(name,/^_dmarc(?:\.(?:notify\.)?lab)?\.nicolasmgioanni\.dev$/);
+      assert.equal(options.redirect,'manual');
+      assert.deepEqual(Object.keys(options.headers),['Accept']);
+    }
+    assert.deepEqual(Object.keys(data).sort(),['at','lab','notify','root']);
+    return [data.root,data.lab,data.notify];
+  }
+  assert.deepEqual(await run(),['none','reject','reject']);
+  const mismatch=Array(3).fill('mismatch'),unknown=Array(3).fill('unknown');
+  assert.deepEqual(await run(d=>({...d,Answer:[...d.Answer,...d.Answer]})),mismatch);
+  assert.deepEqual(await run(d=>{d.Answer[0].data=d.Answer[0].data.replace('check.', 'other.');return d;}),mismatch);
+  assert.deepEqual(await run((d,origin)=>origin.includes('google')?{...d,Status:3,Answer:[]}:d),unknown);
+  assert.deepEqual(await run(()=>Response.redirect('https://example.invalid')),unknown);
+  assert.deepEqual(await run(()=>Response.json({unused:'a'.repeat(9000)})),unknown);
+  assert.deepEqual(await run(d=>({...d,TC:true})),unknown);
 });
