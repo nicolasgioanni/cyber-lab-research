@@ -1,16 +1,24 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {Database} from './local-db.mjs';
 
 const source=readFileSync(new URL('./dashboard.mjs',import.meta.url),'utf8');
-const {portfolioSnapshot,cleanWeekly}=await import('data:text/javascript;base64,'+Buffer.from(source+'\nconst WEEK=604800; export {portfolioSnapshot,cleanWeekly};').toString('base64'));
+const {portfolioSnapshot:readSite,cleanWeekly}=await import('data:text/javascript;base64,'+Buffer.from(source+'\nconst WEEK=604800; export {portfolioSnapshot,cleanWeekly};').toString('base64'));
+let db;
+const portfolioSnapshot=()=>readSite(db);
+const clearFeed=()=>db.engine.exec('DELETE FROM site_check_feed; INSERT INTO site_check_feed(singleton) VALUES(1);');
 const run=(id,date,event='schedule',extra={})=>({id,created_at:date,run_attempt:1,workflow_id:466196683,
   path:'.github/workflows/observability.yml',repository:{id:1285636508,private:false},head_repository:{id:1285636508},
   head_branch:'main',event,status:'completed',...extra});
 const job=(name,marker,extra={})=>({name,status:'completed',conclusion:'success',steps:[{name:marker,status:'completed',conclusion:'success'}],...extra});
 const monday=run(12,'2026-10-05T16:00:00Z'), tuesday=run(13,'2026-10-06T16:00:00Z');
 function fixture(t,runs,jobs) {
-  const calls=[]; let saved;
+  const calls=[];
+  db=new Database();
+  for (const file of ['account-schema.sql','schema.sql','monitor-schema.sql'])
+    db.engine.exec(readFileSync(new URL(file,import.meta.url),'utf8'));
+  t.after(()=>db.engine.close());
   const descriptors=['fetch','caches'].map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]);
   const originalNow=Date.now;
   t.after(()=>{
@@ -30,7 +38,6 @@ function fixture(t,runs,jobs) {
     return Response.json({total_count:Array.isArray(value)?value.length:value.total_count,
       jobs:list.map(job=>({run_id:Number(match[1]),run_attempt:Number(match[2]),...job}))});
   };
-  globalThis.caches={default:{match:async()=>saved?.clone(),put:async(_key,response)=>{saved=response.clone();}}};
   return calls;
 }
 const pub=job('public','SOC v1 public 81 0 0');
@@ -101,7 +108,7 @@ test('retries a failed body stream and a network failure on individual requests'
 test('retries 408 and transient server errors once, then signals retryable',async t=>{
   fixture(t,[],{});
   for (const status of [408,500,502,503,504]) {
-    globalThis.caches=undefined;
+    clearFeed();
     let calls=0;
     globalThis.fetch=async ()=>{calls++; return new Response('',{status});};
     const result=await portfolioSnapshot();
@@ -112,7 +119,7 @@ test('retries 408 and transient server errors once, then signals retryable',asyn
 
 test('stalled attempts time out after at least two seconds within the overall budget',async t=>{
   fixture(t,[],{});
-  globalThis.caches=undefined;
+  clearFeed();
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,'performance');
   t.after(()=>Object.defineProperty(globalThis,'performance',descriptor));
   let elapsed=0;
@@ -148,10 +155,10 @@ test('rate limits, Retry-After, malformed JSON and invalid metadata are terminal
     ()=>Response.json({workflow_runs:[run(17,'2026-10-08T12:00:00Z','schedule',{head_repository:{id:99}}),monday]})
   ];
   for (const make of cases) {
-    globalThis.caches=undefined;
+    clearFeed();
     let calls=0;
     globalThis.fetch=async ()=>{calls++; return make();};
-    assert.equal(await portfolioSnapshot(),null);
+    assert.equal((await portfolioSnapshot()).public,null);
     assert.equal(calls,1);
   }
 });
@@ -159,30 +166,26 @@ test('rate limits, Retry-After, malformed JSON and invalid metadata are terminal
 test('rate-limit cooldown is cached and suppresses rapid requests',async t=>{
   fixture(t,[],{});
   t.mock.method(console,'warn',()=>{});
-  let now=Date.now(), saved, expires=0, calls=0;
+  let now=Date.now(),calls=0;
   Date.now=()=>now;
-  globalThis.caches={default:{match:async()=>now<expires?saved.clone():undefined,put:async (_key,response)=>{
-    saved=response.clone();
-    const ttl=Number(/max-age=(\d+)/.exec(response.headers.get('Cache-Control'))?.[1]);
-    assert.equal(ttl,120); expires=now+ttl*1000;
-  }}};
   globalThis.fetch=async()=>{calls++; return new Response('',{status:429,headers:{'Retry-After':'120'}});};
-  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,1);
+  const limited={public:null,siteIssue:'limit',siteRetryAt:now/1000+120};
+  assert.deepEqual(await portfolioSnapshot(),limited); assert.equal(calls,1);
   now+=119000;
-  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,1);
+  assert.deepEqual(await portfolioSnapshot(),limited); assert.equal(calls,1);
   now+=1000;
-  assert.equal(await portfolioSnapshot(),null); assert.equal(calls,2);
+  assert.equal((await portfolioSnapshot()).public,null); assert.equal(calls,2);
 });
 
 test('diagnostics do not expose provider exceptions or malformed body content',async t=>{
   fixture(t,[],{});
-  globalThis.caches=undefined;
+  clearFeed();
   const warn=t.mock.method(console,'warn',()=>{});
   const sensitive=['private-provider-body','https://private.example/token','secret-token-value'];
   globalThis.fetch=async()=>{throw new Error(sensitive.join(' '));};
   assert.equal((await portfolioSnapshot()).retryable,true);
   globalThis.fetch=async()=>new Response('{'+sensitive.join(' '),{headers:{'Content-Type':'application/json'}});
-  assert.equal(await portfolioSnapshot(),null);
+  assert.equal((await portfolioSnapshot()).public,null);
   const logs=warn.mock.calls.map(call=>call.arguments.join(' ')).join('\n');
   assert.match(logs,/network/); assert.match(logs,/validation/);
   for (const value of sensitive) assert.equal(logs.includes(value),false);
@@ -197,23 +200,26 @@ test('does not fetch jobs from old Monday or manual runs to obtain mail data',as
   assert.equal(calls.filter(url=>url.includes('/12/attempts/')).length,0);
 });
 
-test('ignores the old cache with GitHub mail results and stores the new result under a versioned key',async t=>{
-  const calls=fixture(t,[monday],{12:[pub,post]});
-  const keys=[];
-  globalThis.caches={default:{match:async key=>{
-    keys.push(String(key));
-    return String(key).includes('/v2/') ? Response.json({postmark:{status:'review'}}) : undefined;
-  },put:async (key)=>{keys.push(String(key));}}};
+test('ignores old caches and stores only a bounded projection, never provider or mail data',async t=>{
+  fixture(t,[monday],{12:[pub,post]});
+  let cacheReads=0;
+  globalThis.caches={default:{match:async()=>{cacheReads++;return Response.json({postmark:{status:'review'}});}}};
   const result=await portfolioSnapshot();
   assert.equal(result.public.status,'pass'); assert.equal(result.postmark,undefined);
-  assert.ok(calls.length>0);
-  assert.ok(keys.length>=2); assert.ok(keys.every(key=>key.endsWith('/v3/site')));
+  assert.equal(cacheReads,0);
+  const row=db.engine.prepare('SELECT * FROM site_check_feed').get();
+  assert.deepEqual(JSON.parse(row.report),result.public);
+  assert.equal(row.refresh_after,Date.now()/1000+600);
+  assert.equal(row.lease_until,0);
+  db.engine.prepare('UPDATE site_check_feed SET report=?').run(JSON.stringify({...result.public,passed:17,other:'extra'}));
+  globalThis.fetch=async()=>{throw Error('offline')};
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'busy',retryable:true});
 });
 
 test('invalid trusted metadata does not select an older success',async t=>{
   const bad=run(17,'2026-10-08T12:00:00Z','schedule',{head_repository:{id:99}});
   fixture(t,[bad,monday],{12:[pub,post]});
-  assert.equal(await portfolioSnapshot(),null);
+  assert.equal((await portfolioSnapshot()).public,null);
 });
 
 test('job identity, failed markers and pre-contract jobs never produce a success',async t=>{
@@ -266,7 +272,7 @@ test('weekly boundary uses Monday New York time across the DST change',()=>{
 
 test('partial job pages fail closed',async t=>{
   fixture(t,[monday],{12:{total_count:3,jobs:[pub,post]}});
-  assert.equal(await portfolioSnapshot(),null);
+  assert.equal((await portfolioSnapshot()).public,null);
 });
 test('duplicate contract markers fail closed',async t=>{
   const duplicate=job('public','SOC v1 public 81 0 0');
@@ -280,7 +286,7 @@ test('duplicate contract markers fail closed',async t=>{
 
 test('jobs without a valid total count fail closed',async t=>{
   fixture(t,[monday],{12:{jobs:[pub,post]}});
-  assert.equal(await portfolioSnapshot(),null);
+  assert.equal((await portfolioSnapshot()).public,null);
 });
 
 test('redirects are not followed or accepted as a monitoring result',async t=>{
@@ -290,7 +296,7 @@ test('redirects are not followed or accepted as a monitoring result',async t=>{
     redirects.push(options.redirect);
     return new Response(JSON.stringify({workflow_runs:[]}),{status:302,headers:{Location:'https://example.invalid/','Content-Type':'application/json'}});
   };
-  assert.equal(await portfolioSnapshot(),null);
+  assert.equal((await portfolioSnapshot()).public,null);
   assert.deepEqual(redirects,['manual']);
 });
 test('non-200, redirected and malformed content-type responses fail closed',async t=>{
@@ -304,9 +310,9 @@ test('non-200, redirected and malformed content-type responses fail closed',asyn
   ];
   for (const make of cases) {
     const redirects=[];
-    globalThis.caches=undefined;
+    clearFeed();
     globalThis.fetch=async (_url,options)=>{redirects.push(options.redirect); return make();};
-    assert.equal(await portfolioSnapshot(),null);
+    assert.equal((await portfolioSnapshot()).public,null);
     assert.deepEqual(redirects,['manual']);
   }
 });
@@ -315,5 +321,119 @@ test('accepts GitHub JSON with a UTF-8 charset',async t=>{
   fixture(t,[],{});
   globalThis.fetch=async()=>new Response(JSON.stringify({workflow_runs:[]}),{
     status:200,headers:{'Content-Type':'application/json; charset=utf-8'}});
-  assert.deepEqual(await portfolioSnapshot(),{public:null});
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'empty',siteRetryAt:Date.now()/1000+60});
+});
+
+test('a refused request with quota left recovers in a minute instead of waiting for the hourly reset',async t=>{
+  const calls=fixture(t,[tuesday],{13:[pub]});
+  let now=Date.now();
+  Date.now=()=>now;
+  const upstream=globalThis.fetch;
+  globalThis.fetch=async()=>new Response('',{status:403,headers:{
+    'x-ratelimit-remaining':'49','x-ratelimit-reset':String(now/1000+3000)}});
+  const denied={public:null,siteIssue:'denied',siteRetryAt:now/1000+60};
+  assert.deepEqual(await portfolioSnapshot(),denied);
+  globalThis.fetch=upstream;
+  now+=59000;
+  assert.deepEqual(await portfolioSnapshot(),denied);
+  assert.equal(calls.length,0);
+  now+=1000;
+  const fresh=await portfolioSnapshot();
+  assert.equal(fresh.public.passed,81); assert.equal(calls.length,2);
+  assert.equal(fresh.siteIssue,undefined);
+});
+
+test('provider cooldown and verified history are distinct, with automatic recovery to the newest failure',async t=>{
+  const runs=[run(21,'2026-10-09T16:00:00Z')];
+  const calls=fixture(t,runs,{21:[pub],22:[job('public','SOC v1 public 80 1 0',{conclusion:'failure'})]});
+  let now=Date.now();
+  Date.now=()=>now;
+  const {public:verified}=await portfolioSnapshot();
+  const upstream=globalThis.fetch;
+  now+=601000;
+  const reset=now/1000+600;
+  globalThis.fetch=async()=>new Response('',{status:403,headers:{
+    'retry-after':'120','x-ratelimit-remaining':'0','x-ratelimit-reset':String(reset)}});
+  const delayed={public:null,siteIssue:'limit',lastSite:verified,siteRetryAt:reset};
+  assert.deepEqual(await portfolioSnapshot(),delayed);
+  globalThis.fetch=upstream;
+  runs.unshift(run(22,'2026-10-10T00:12:00Z'));
+  now+=599000;
+  assert.deepEqual(await portfolioSnapshot(),delayed); assert.equal(calls.length,2);
+  now+=1000;
+  const current=await portfolioSnapshot();
+  assert.deepEqual([current.public.status,current.public.runId,current.public.failed],['fail',22,1]);
+  assert.equal(current.lastSite,undefined); assert.equal(calls.length,4);
+});
+
+test('parallel cold readers share a single lookup and a crashed lease expires',async t=>{
+  const calls=fixture(t,[monday],{12:[pub]});
+  let now=Date.now();
+  Date.now=()=>now;
+  const replies=await Promise.all([portfolioSnapshot(),portfolioSnapshot(),portfolioSnapshot()]);
+  assert.equal(replies.filter(r=>r.public?.passed===81).length,1);
+  assert.equal(replies.filter(r=>r.siteIssue==='busy').length,2);
+  assert.equal((await portfolioSnapshot()).public.passed,81);
+  assert.equal(calls.length,2);
+  clearFeed();
+  db.engine.prepare('UPDATE site_check_feed SET lease_until=?').run(now/1000+12);
+  assert.equal((await portfolioSnapshot()).siteIssue,'busy');
+  now+=12000;
+  assert.equal((await portfolioSnapshot()).public.passed,81);
+  assert.equal(calls.length,4);
+});
+
+test('a known new attempt suppresses earlier history even when its jobs are temporarily unavailable',async t=>{
+  const runs=[run(23,'2026-10-09T16:00:00Z')];
+  fixture(t,runs,{23:[pub]});
+  let now=Date.now();
+  Date.now=()=>now;
+  assert.equal((await portfolioSnapshot()).public.passed,81);
+  now+=601000;
+  runs[0].run_attempt++;
+  const upstream=globalThis.fetch;
+  globalThis.fetch=async(url,options)=>url.includes('/jobs?')?new Response('',{status:429}):upstream(url,options);
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'limit',siteRetryAt:now/1000+60});
+  assert.equal(db.engine.prepare('SELECT report FROM site_check_feed').get().report,null);
+});
+
+test('pending results are checked again on the next poll, terminal validation clears any prior success',async t=>{
+  const runs=[run(24,'2026-10-09T20:00:00Z','schedule',{status:'queued'})];
+  fixture(t,runs,{24:[pub]});
+  let now=Date.now();
+  Date.now=()=>now;
+  assert.equal((await portfolioSnapshot()).public.status,'pending');
+  runs[0].status='completed';
+  now+=30000;
+  assert.equal((await portfolioSnapshot()).public.passed,81);
+  now+=601000;
+  runs[0].repository.private=true;
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'invalid',siteRetryAt:now/1000+60});
+});
+
+test('the final allowed response respects quota on subsequent calls without extending freshness',async t=>{
+  const runs=[run(25,'2026-10-09T20:00:00Z')];
+  const calls=fixture(t,runs,{25:[pub]});
+  let now=Date.now();
+  Date.now=()=>now;
+  const reset=now/1000+1800;
+  const upstream=globalThis.fetch;
+  let last='jobs';
+  globalThis.fetch=async(url,options)=>{
+    const res=await upstream(url,options);
+    if (url.includes(last)) {
+      res.headers.set('x-ratelimit-remaining','0');
+      res.headers.set('x-ratelimit-reset',String(reset));
+    }
+    return res;
+  };
+  const {public:verified}=await portfolioSnapshot();
+  assert.equal(verified.passed,81);
+  now+=600000;
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'limit',lastSite:verified,siteRetryAt:reset});
+  assert.equal(calls.length,2);
+  clearFeed();
+  last='workflows';
+  assert.deepEqual(await portfolioSnapshot(),{public:null,siteIssue:'limit',siteRetryAt:reset});
+  assert.equal(calls.length,3);
 });

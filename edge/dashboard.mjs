@@ -231,13 +231,12 @@ async function ownerMonitor(request,env,ownerArgs) {
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
   const origin=new URL(request.url).origin;
   const [lab,home,site,emailSecurity,postmark,coverage]=await Promise.all([
-    labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(),
+    labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(db),
     emailSecuritySnapshot(env,state.mode,state.now,origin),weeklySnapshot(env,state.mode,origin),
     coverageSnapshot(env,state.mode,origin)]);
   // Join only inside this owner request. No mail data enters the public site cache.
-  const portfolio={public:site?.public ?? null,postmark,coverage};
+  const portfolio={...site,postmark,coverage};
   if (coverage) portfolio.reportingDns=await reportingDns();
-  if (site?.retryable) portfolio.retryable=true;
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
   return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});
 }
@@ -245,14 +244,13 @@ async function ownerMonitor(request,env,ownerArgs) {
 // The dashboard consumes only a small, public producer contract. The cache contains
 // the projected result, never GitHub's response or any owner request information.
 const PORTFOLIO_API='https://api.github.com/repos/nicolasgioanni/Smart-Porfolio';
-const PORTFOLIO_CACHE='https://portfolio-monitor.internal/v3/site';
 const PORTFOLIO_WORKFLOW=466196683, PORTFOLIO_REPO=1285636508;
 
 // Distinguish transport failures from invalid or untrusted producer responses.
 const PORTFOLIO_NETWORK=Symbol('network'), PORTFOLIO_TIMEOUT=Symbol('timeout'), PORTFOLIO_HTTP=Symbol('http'),
-  PORTFOLIO_RATE=Symbol('rate-limit'), PORTFOLIO_VALIDATION=Symbol('response-validation');
+  PORTFOLIO_DENIED=Symbol('denied'), PORTFOLIO_RATE=Symbol('rate-limit'), PORTFOLIO_VALIDATION=Symbol('response-validation');
 const portfolioTemporary=error=>[PORTFOLIO_NETWORK,PORTFOLIO_TIMEOUT,PORTFOLIO_HTTP].includes(error);
-const PORTFOLIO_CATEGORIES=new Set([PORTFOLIO_NETWORK,PORTFOLIO_TIMEOUT,PORTFOLIO_HTTP,PORTFOLIO_RATE,PORTFOLIO_VALIDATION]);
+const PORTFOLIO_CATEGORIES=new Set([PORTFOLIO_NETWORK,PORTFOLIO_TIMEOUT,PORTFOLIO_HTTP,PORTFOLIO_RATE,PORTFOLIO_DENIED,PORTFOLIO_VALIDATION]);
 function portfolioDiagnostic(stage,error) {
   console.warn('Portfolio monitor',stage,PORTFOLIO_CATEGORIES.has(error)?error.description:'response-validation');
 }
@@ -264,12 +262,17 @@ async function portfolioRead(url,context,controller) {
   } catch { throw PORTFOLIO_NETWORK; }
   if (controller.signal.aborted) throw PORTFOLIO_TIMEOUT;
   const retryAfter=res.headers.get('retry-after');
+  // A reset time appears even on responses with plenty of quota left.
+  const exhausted=res.headers.get('x-ratelimit-remaining')==='0';
+  if (exhausted) {
+    const reset=Number(res.headers.get('x-ratelimit-reset'))-Math.floor(Date.now()/1000);
+    context.backoff=Math.min(86400,Math.max(60,Number.isSafeInteger(reset)?reset:0));
+  }
   if (retryAfter || res.status===403 || res.status===429) {
     const seconds=/^\d+$/.test(retryAfter || '') ? Number(retryAfter) :
       Math.ceil((Date.parse(retryAfter || '')-Date.now())/1000);
-    const reset=(res.status===403 || res.status===429) ?
-      Number(res.headers.get('x-ratelimit-reset'))-Math.floor(Date.now()/1000) : 0;
-    context.backoff=Math.min(86400,Math.max(context.backoff,60,Number.isFinite(seconds)?seconds:0,Number.isFinite(reset)?reset:0));
+    context.backoff=Math.min(86400,Math.max(context.backoff,60,Number.isFinite(seconds)?seconds:0));
+    if (res.status===403 && !exhausted && !retryAfter) throw PORTFOLIO_DENIED;
     throw PORTFOLIO_RATE;
   }
   if (!res.redirected && (res.status===408 || [500,502,503,504].includes(res.status))) throw PORTFOLIO_HTTP;
@@ -288,6 +291,7 @@ async function portfolioRead(url,context,controller) {
   try { return JSON.parse(await new Blob(chunks).text()); } catch { throw PORTFOLIO_VALIDATION; }
 }
 async function portfolioJson(url,context,stage) {
+  if (context.backoff) throw PORTFOLIO_RATE;
   let previous;
   for (let attempt=0;attempt<2;attempt++) {
     const remaining=context.deadline-performance.now();
@@ -344,14 +348,54 @@ function portfolioResult(run,jobs) {
   if (job.conclusion!==(status==='pass'?'success':'failure')) return fallback;
   return {...base,status,passed,failed,unavailable};
 }
-async function portfolioSnapshot() {
-  const cache=globalThis.caches?.default;
+// Recheck the exact public projection before returning a stored row. Cached
+// history is informational only and never fills the current result on an error.
+function storedSite(value,now) {
+  if (!value || value.length>256) return null;
+  let report;
+  try { report=JSON.parse(value); } catch { return null; }
+  if (!guardKeys(report,['runId','at','status','passed','failed','unavailable'])) return null;
+  const {runId,at,status,passed,failed,unavailable}=report;
+  if (!Number.isSafeInteger(runId) || runId<=0 || !Number.isSafeInteger(at) || at<=0 || at>now+300) return null;
+  const counts=[passed,failed,unavailable];
+  if (counts.every(n=>n===null)) return ['pending','unavailable'].includes(status) ? report : null;
+  if (!counts.every(n=>Number.isSafeInteger(n) && n>=0) || passed+failed+unavailable!==81 ||
+      status!==(failed?'fail':unavailable?'unavailable':'pass')) return null;
+  return report;
+}
+
+function portfolioDelay(issue,retryAt,previous,now) {
+  const result={public:null,siteIssue:issue};
+  if (retryAt>now) result.siteRetryAt=retryAt;
+  else if (issue==='busy') result.retryable=true;
+  if (['limit','busy','denied'].includes(issue) && previous && previous.passed!==null &&
+      previous.at<=now && now-previous.at<=36*3600) result.lastSite=previous;
+  return result;
+}
+
+async function portfolioSnapshot(db) {
+  const start=Math.floor(Date.now()/1000),lease=start+12;
+  let previous=null;
   try {
-    const cached=await cache?.match(PORTFOLIO_CACHE);
-    if (cached) return await cached.json();
-  } catch { /* cache errors must not affect the dashboard */ }
-  let result=null, retryable=false;
+    const row=await db.prepare('SELECT refresh_after,valid_until,lease_until,issue,report FROM site_check_feed WHERE singleton=1').first();
+    previous=storedSite(row.report,start);
+    if (row.refresh_after>start) {
+      if (row.issue) return portfolioDelay(row.issue,row.refresh_after,previous,start);
+      if (row.valid_until<=start) return portfolioDelay('limit',row.refresh_after,previous,start);
+      if (previous) return {public:previous};
+    }
+    // Concurrent dashboard tabs, regions and cold starts share one bounded
+    // refresh. A crashed invocation cannot hold the lease indefinitely.
+    if (row.lease_until>start) return portfolioDelay('busy',0,previous,start);
+    const claimed=await db.prepare('UPDATE site_check_feed SET lease_until=? WHERE singleton=1 AND lease_until<=? AND refresh_after=?')
+      .bind(lease,start,row.refresh_after).run();
+    if (claimed.meta.changes!==1) return portfolioDelay('busy',0,previous,start);
+  } catch {
+    portfolioDiagnostic('cache',PORTFOLIO_VALIDATION);
+    return portfolioDelay('busy',0,null,start);
+  }
   const context={deadline:performance.now()+6000,backoff:0};
+  let report=null,issue=null,delay=60;
   try {
     const data=await portfolioJson(PORTFOLIO_API+'/actions/workflows/'+PORTFOLIO_WORKFLOW+'/runs?branch=main&per_page=20',context,'list');
     if (!Array.isArray(data.workflow_runs)) { portfolioDiagnostic('list',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION; }
@@ -359,6 +403,8 @@ async function portfolioSnapshot() {
     if (candidates.some(run=>!portfolioRun(run))) { portfolioDiagnostic('list',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION; }
     const runs=candidates.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at) || b.id-a.id);
     const run=runs[0];
+    // Once the latest run is known, a prior run or attempt cannot stand in for it.
+    previous=null;
     let jobs;
     if (run?.status==='completed') {
       jobs=await portfolioJson(PORTFOLIO_API+'/actions/runs/'+run.id+'/attempts/'+run.run_attempt+'/jobs?per_page=100',context,'jobs');
@@ -366,12 +412,24 @@ async function portfolioSnapshot() {
         portfolioDiagnostic('jobs',PORTFOLIO_VALIDATION); throw PORTFOLIO_VALIDATION;
       }
     }
-    result={public:run ? portfolioResult(run,jobs) : null};
-  } catch (error) { retryable=portfolioTemporary(error); }
-  if (retryable && !context.backoff) return {public:null,retryable:true};
+    if (!run) issue='empty';
+    else {
+      report=portfolioResult(run,jobs);
+      if (report.passed!==null) delay=600;
+      else if (report.status==='pending') delay=30;
+    }
+  } catch (error) {
+    issue=error===PORTFOLIO_RATE ? 'limit' : error===PORTFOLIO_DENIED ? 'denied' :
+      portfolioTemporary(error) ? 'busy' : 'invalid';
+    if (issue==='busy') delay=0;
+    if (issue!=='invalid') report=previous;
+  }
+  const now=Math.floor(Date.now()/1000);
+  const next=now+Math.max(delay,context.backoff);
   try {
-    if (cache) await cache.put(PORTFOLIO_CACHE,Response.json(result,{headers:{'Cache-Control':'public, max-age='+
-      (context.backoff || (result?'600':'60'))}}));
-  } catch { /* cache availability is optional */ }
-  return result;
+    const saved=await db.prepare('UPDATE site_check_feed SET refresh_after=?,valid_until=?,lease_until=0,issue=?,report=? WHERE singleton=1 AND lease_until=?')
+      .bind(next,issue ? 0 : now+delay,issue,report ? JSON.stringify(report) : null,lease).run();
+    if (saved.meta.changes!==1) return portfolioDelay('busy',0,null,now);
+  } catch { portfolioDiagnostic('cache',PORTFOLIO_VALIDATION); }
+  return issue ? portfolioDelay(issue,next,report,now) : {public:report};
 }
