@@ -458,6 +458,8 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 .monitor-card th { color: var(--color-muted); }
 .monitor-card td { font: .8rem/1.4 var(--monitor-mono); }
 .monitor-card :is(th,td):not(:first-child) { padding-left: .55rem; text-align: right; }
+.monitor-card .monitor-dmarc-counts { table-layout: fixed; }
+.monitor-dmarc-counts th[scope="row"] { font-weight: normal; color: var(--color-ink-strong); }
 
 @media (max-width: 860px) {
   .monitor-portfolio-columns, .monitor-email-columns { grid-template-columns: minmax(0,1fr); gap: var(--space-5); }
@@ -478,6 +480,7 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
   .monitor-banner strong { flex-basis: 100%; order: 1; }
   .monitor-banner h2 { order: 1; }
   .monitor-card td { font-size: .73rem; }
+  .monitor-dmarc-counts th { font-size: .75rem; }
   .monitor-value { max-width: 65%; }
 }
 @media (max-width: 380px) {

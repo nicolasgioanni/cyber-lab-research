@@ -23,7 +23,7 @@ The [Access Notice](https://lab.nicolasmgioanni.dev/access-notice), [Privacy Pol
 
 ## Portfolio health
 
-The owner dashboard shows two independent reports in **Overview**. A failure in one source leaves the other available. The dashboard cannot change DNS.
+The owner dashboard shows independent site and mail reports in **Overview**. A failure in one source leaves the other available. The dashboard cannot change DNS.
 
 **Site checks** link to the latest [Portfolio health workflow](https://github.com/nicolasgioanni/Smart-Porfolio/actions/workflows/observability.yml) on GitHub. The edge reads the [public summary step](https://github.com/nicolasgioanni/Smart-Porfolio/blob/main/docs/operations/RUNTIME_POSTURE.md#scheduled-health-checks) for the upstream repository's `main` branch and matching run attempt. It sends no token or browser session data. It never substitutes an earlier successful run. Site results become stale after 36 hours.
 
@@ -34,6 +34,14 @@ The edge caches the projected site result for up to ten minutes. A temporary Git
 The owner monitor reads `GET https://guard.internal/v1/weekly` over the same private binding and authorization checks as the status panel below. The Postmark credential stays with the Cloudflare collector. GitHub supplies no mail results. The lab reads no raw reports and never caches the weekly response. The weekly response contains exactly `version` (1), `at`, `sourceAt`, `periodEnd` (Unix seconds), `policy` (none, quarantine or reject), `status` (insufficient, investigate or review) and `cleanWeeks` (0–2).
 
 The exclusive period end is Monday at 00:00 UTC. The report window opens that Monday at 09:17 New York time and closes the following Monday at 00:00 UTC. Source data must have been collected after the period closed and within 24 hours of the report. The previous report expires when the next window opens or after eight days, whichever comes first. A missing or invalid weekly report shows **Hold · no current report**. Verify with `node --test edge/portfolio-*.test.mjs edge/test.mjs` offline.
+
+### Live mail coverage
+
+**Postmark coverage** shows when tracking began, the last collection, and the number of retained reports. History counts complete weeks since tracking began under the current DNS record. A week can be old enough for review while still lacking complete, clean reports. Flagged authentication results and unclassified reports appear separately. A collection older than 24 hours shows as stale.
+
+**External delivery** tracks the Gmail test and the last gap alert. A collection at least 48 hours after a confirmed Gmail test or contact email delivery can flag a missing report in **Overview** and **Alerts**. Coverage means a report interval includes the delivery time. Aggregate reports cannot identify an individual message. **Other domains** shows reports, messages and failures received for the root, lab and notification domains over the last 14 days. Those counts have no effect on the portfolio sender’s weekly score.
+
+The owner monitor requests `GET https://guard.internal/v1/coverage` over the same private service binding. It accepts only version 1 summaries up to 45 minutes old with bounded counts, timestamps and fixed status labels. Missing data stays unavailable. The dashboard receives no addresses, raw reports or credentials. The response is never cached.
 
 ## Private email security guard
 

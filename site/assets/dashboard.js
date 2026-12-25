@@ -192,21 +192,30 @@
     return figure;
   }
 
-  function alerts(lab,compact=false) {
+  function reportGap(data) {
+    const now=Math.floor(Date.now()/1000);
+    const fresh=(at,age)=>Number.isSafeInteger(at) && at>0 && at<=now && now-at<=age;
+    return fresh(data?.asOf,2700) && fresh(data?.collected,86400) ? data.gap : 'unavailable';
+  }
+  function alerts(lab,compact=false,coverage) {
     const card=panel('Lab alerts',compact && 'Alerts');
+    const overdue=reportGap(coverage)==='overdue';
+    const warning='DMARC coverage overdue';
+    const open=lab.alerts.length+Number(overdue);
     if (compact) {
       const top=lab.alerts[0];
       card.classList.add('monitor-banner');
-      card.dataset.level=top?.severity || 'quiet';
-      if (top) {
-        card.append(element('span',name(top.severity),'monitor-severity'),
-          element('strong',name(top.event)),element('span',lab.alerts.length+' open','monitor-meta'));
+      card.dataset.level=top?.severity || (overdue ? 'warning' : 'quiet');
+      if (open) {
+        card.append(element('span',name(card.dataset.level),'monitor-severity'),
+          element('strong',top ? name(top.event) : warning),element('span',open+' open','monitor-meta'));
       } else card.append(element('span','No active alerts in the recorded events.'));
       return card;
     }
     card.append(element('h3','Open alerts'));
-    if (!lab.alerts.length) card.append(element('p','No active alerts in the recorded events.'));
+    if (!open) card.append(element('p','No active alerts in the recorded events.'));
     for (const alert of lab.alerts) row(card,name(alert.event),name(alert.severity)+' · '+alert.count+' · '+time(alert.at),alert.severity);
+    if (overdue) row(card,warning,'No report covering a confirmed delivery after 48 hours.','warning');
     card.append(element('h3','Resolved in the last 24 hours'));
     if (!lab.recovered.length) card.append(element('p','No recent resolutions.'));
     for (const alert of lab.recovered) row(card,name(alert.event),'Resolved · '+time(alert.at));
@@ -268,7 +277,71 @@
     row(mailColumn,'Reported',validTime(mail?.at) ? time(mail.at) : 'Unknown');
     columns.append(siteColumn,mailColumn);
     card.append(columns);
+    mailCoverage(card,columns,portfolio?.coverage,mailFreshness==='Current' ? mail.status : null);
     return card;
+  }
+  function mailCoverage(card,columns,data,weeklyStatus) {
+    const now=Math.floor(Date.now()/1000);
+    const valid=t=>Number.isSafeInteger(t) && t>0 && t<=now;
+    const format=t=>valid(t) ? time(t) : 'Unavailable';
+    const count=n=>Number.isSafeInteger(n) && n>=0 ? n.toLocaleString() : 'Unavailable';
+    const label=(labels,key)=>typeof key==='string' && Object.hasOwn(labels,key) ? labels[key] : 'Unavailable';
+    if (!valid(data?.asOf) || now-data.asOf>2700) {
+      card.append(element('p','Live mail coverage unavailable.','monitor-warning'));
+      return;
+    }
+    const source=element('section'),delivery=element('section');
+    source.append(element('h3','Postmark coverage'));
+    const stale=valid(data.collected) && now-data.collected>86400;
+    const current=valid(data.collected) && !stale;
+    let state='Unavailable', level='warning';
+    if (stale) state='Collection stale';
+    else if (current && data.issues>0) { state='Check authentication'; level='critical'; }
+    else if (current && data.reports===0) state='No reports yet';
+    else if (current && data.unknown>0) state='Unclassified reports';
+    else if (current && data.reports>0 && data.issues===0 && data.unknown===0) {
+      if (weeklyStatus==='insufficient' && data.eligibleWeeks===2) state='Weekly coverage incomplete';
+      else { state='Receiving reports'; level=''; }
+    }
+    row(source,'Collection',state,level);
+    row(source,'History',!current || !Number.isSafeInteger(data.eligibleWeeks) ? 'Unavailable' :
+      data.eligibleWeeks===2 ? 'Two full weeks' : 'Building · '+data.eligibleWeeks+' / 2 full weeks');
+    row(source,'Tracking since',format(data.since));
+    row(source,'Last collection',format(data.collected));
+    row(source,'Retained reports',current ? count(data.reports) : 'Unavailable');
+    if (current && (data.issues || data.unknown))
+      row(source,'Reports to check',count(data.issues)+' flagged · '+count(data.unknown)+' unclassified','warning');
+
+    delivery.append(element('h3','External delivery'));
+    row(delivery,'Gmail test',label({none:'No test yet',pending:'Pending',sent:'Sent',delivered:'Delivered',
+      failed:'Failed'},data.external),data.external==='failed' ? 'critical' : '');
+    row(delivery,'Last attempt',format(data.externalAt));
+    const gap=reportGap(data);
+    row(delivery,'Report window',label({no_traffic:'No confirmed delivery',waiting:'Awaiting reports',
+      overdue:'Overdue · 48h or more',covered:'Covered'},gap),gap==='overdue' ? 'warning' : '');
+    row(delivery,'Last gap alert',data.alertAt===null && data.external!=='unavailable' ? 'None recorded' : format(data.alertAt));
+    delivery.append(element('p','After 48 hours, we check whether any report covers the time of a Gmail test or contact email delivery. Reports cannot identify individual messages.','monitor-note'));
+    columns.append(source,delivery);
+
+    card.append(element('h3','Other domains · Last 14 days'));
+    if (!data.inbox) {
+      card.append(element('p','Domain counts unavailable.','monitor-warning'));
+      return;
+    }
+    const table=element('table',null,'monitor-dmarc-counts');
+    table.setAttribute('aria-label','Aggregate mail reports in the last 14 days');
+    const header=element('tr');
+    for (const title of ['Domain','Reports','Messages','Failures']) header.append(element('th',title));
+    table.append(header);
+    for (const [key,title] of [['root','Root'],['lab','lab'],['notify','notify.lab']]) {
+      const item=data.inbox[key];
+      const line=element('tr'), domain=element('th',title);
+      domain.setAttribute('scope','row');
+      line.append(domain,element('td',count(item?.reports)),element('td',count(item?.messages)),
+        element('td',count(item?.failures),item?.failures>0 ? 'monitor-warning' : ''));
+      table.append(line);
+    }
+    card.append(table,element('p','These domain totals are separate from the portfolio sender’s weekly score.','monitor-note'));
   }
   function emailSecurityStatus(data) {
     const card=panel('Email security');
@@ -357,10 +430,10 @@
       case 'Overview': {
         const bottom=element('div',null,'monitor-strip');
         bottom.append(deliveryStatus(lab,summary),devices(state,true),homeStatus(home,true));
-        target.replaceChildren(alerts(lab,true),portfolioStatus(snapshot.portfolio,view.quickRetryPending),emailSecurityStatus(snapshot.emailSecurity),graph(summary),activity(summary,true),bottom);
+        target.replaceChildren(alerts(lab,true,snapshot.portfolio?.coverage),portfolioStatus(snapshot.portfolio,view.quickRetryPending),emailSecurityStatus(snapshot.emailSecurity),graph(summary),activity(summary,true),bottom);
         break;
       }
-      case 'Alerts': target.replaceChildren(alerts(lab),deliveryStatus(lab,summary)); break;
+      case 'Alerts': target.replaceChildren(alerts(lab,false,snapshot.portfolio?.coverage),deliveryStatus(lab,summary)); break;
       case 'Access': target.replaceChildren(graph(summary),activity(summary)); break;
       case 'Devices':
         revocation=new AbortController();
