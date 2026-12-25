@@ -81,3 +81,15 @@ WHEN EXISTS(SELECT 1 FROM monitor_collector WHERE expires_at>unixepoch())
 BEGIN
   INSERT INTO monitor_stream(sample_at,sample_event,sample_route) VALUES(NEW.at,NEW.event,NEW.route);
 END;
+
+-- One shared refresh clock for the public site check, independent of owner sessions.
+-- Only the projected run summary can be retained, never the GitHub response.
+CREATE TABLE IF NOT EXISTS site_check_feed (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  refresh_after INTEGER NOT NULL DEFAULT 0,
+  valid_until INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  issue TEXT CHECK(issue IN ('busy','limit','denied','invalid','empty')),
+  report TEXT CHECK(length(report)<=256)
+);
+INSERT OR IGNORE INTO site_check_feed(singleton) VALUES(1);

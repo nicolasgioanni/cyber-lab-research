@@ -250,14 +250,32 @@
     const siteFreshness=freshness(site?.at,36*3600);
     const siteColumn=element('section');
     siteColumn.append(element('h3','Site checks'));
-    row(siteColumn,'Result',siteFreshness==='Stale' ? 'Hold · stale' : siteFreshness==='Unknown' ? (quickRetryPending && site===null ? 'Retrying…' : 'Hold · no current report') :
-      status(site?.status,{pass:'Passed',fail:'Failed',unavailable:'Unavailable',pending:'Pending'}),
-      siteFreshness==='Current' && site?.status==='fail' ? 'critical' : '');
-    row(siteColumn,'Checks',[site?.passed,site?.failed,site?.unavailable].some(knownCount) ?
-      checkCount(site?.passed)+' passed · '+checkCount(site?.failed)+' failed · '+checkCount(site?.unavailable)+' unavailable' : 'Unavailable');
-    row(siteColumn,'Freshness',siteFreshness);
-    row(siteColumn,'Checked',validTime(site?.at) ? time(site.at) : 'Unknown');
-    runLink(siteColumn,site?.runId,'View site check run','portfolio-site-run');
+    const issue=portfolio?.siteIssue;
+    const reasons={limit:'GitHub rate limit',denied:'GitHub denied access',busy:'Refresh delayed',
+      invalid:'Report failed validation',empty:'No eligible workflow run'};
+    if (site===null && typeof issue==='string' && Object.hasOwn(reasons,issue)) {
+      row(siteColumn,'Result',(quickRetryPending ? 'Retrying… ' : 'Hold · ')+reasons[issue],'warning');
+      const retry=portfolio.siteRetryAt, now=Math.floor(Date.now()/1000);
+      if (Number.isSafeInteger(retry) && retry>now && retry<=now+86400)
+        row(siteColumn,'Retry after',time(retry));
+      const previous=portfolio.lastSite;
+      if (['limit','denied','busy'].includes(issue) && freshness(previous?.at,36*3600)==='Current' &&
+          ['pass','fail','unavailable'].includes(previous.status) && Number.isSafeInteger(previous.runId) && previous.runId>0 &&
+          [previous.passed,previous.failed,previous.unavailable].every(knownCount)) {
+        row(siteColumn,'Last verified checks',count(previous.passed)+' succeeded · '+count(previous.failed)+' failed · '+count(previous.unavailable)+' unavailable');
+        row(siteColumn,'Previous run',time(previous.at));
+        runLink(siteColumn,previous.runId,'View previous site check run','portfolio-previous-run');
+      }
+    } else {
+      row(siteColumn,'Result',siteFreshness==='Stale' ? 'Hold · stale' : siteFreshness==='Unknown' ? (quickRetryPending && site===null ? 'Retrying…' : 'Hold · no current report') :
+        status(site?.status,{pass:'Passed',fail:'Failed',unavailable:'Unavailable',pending:'Pending'}),
+        siteFreshness==='Current' && site?.status==='fail' ? 'critical' : '');
+      row(siteColumn,'Checks',[site?.passed,site?.failed,site?.unavailable].some(knownCount) ?
+        checkCount(site?.passed)+' passed · '+checkCount(site?.failed)+' failed · '+checkCount(site?.unavailable)+' unavailable' : 'Unavailable');
+      row(siteColumn,'Freshness',siteFreshness);
+      row(siteColumn,'Checked',validTime(site?.at) ? time(site.at) : 'Unknown');
+      runLink(siteColumn,site?.runId,'View site check run','portfolio-site-run');
+    }
     const mail=portfolio?.postmark;
     const mailFreshness=freshness(mail?.at,8*86400);
     const mailColumn=element('section');

@@ -1109,7 +1109,7 @@ test('owner monitoring separates lab alerts from examples, grants no guest acces
   assert.equal(result.status,200);
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
-  assert.deepEqual(data.portfolio,{public:null,postmark:null,coverage:null,retryable:true});
+  assert.deepEqual(data.portfolio,{public:null,siteIssue:'busy',postmark:null,coverage:null,retryable:true});
   assert.equal(portfolioCalls,2);
   assert.equal(data.emailSecurity,null);
   assert.equal(guardCalls,0);
@@ -1409,7 +1409,7 @@ test('production Pages signed owner alone can read guard status through normal s
   const data=await result.json();
   assert.deepEqual(data.emailSecurity,status);
   const {reportingDns,...portfolio}=data.portfolio;
-  assert.deepEqual(portfolio,{public:null,retryable:true,postmark:weekly,coverage});
+  assert.deepEqual(portfolio,{public:null,siteIssue:'busy',retryable:true,postmark:weekly,coverage});
   assert.deepEqual([reportingDns.root,reportingDns.lab,reportingDns.notify],['unknown','unknown','unknown']);
   assert.equal(calls,3);
   const preview=await call(e,path,{cookie:owner.cookie,otherHost:'https://preview.pages.dev'});
@@ -1442,4 +1442,34 @@ test('production Pages signed owner alone can read guard status through normal s
   assert.equal((await call(e,'/api/session/challenge',{cookie:owner.cookie,method:'POST',
     headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
   assert.equal(calls,3);
+});
+
+test('owner site checks use a private, reusable projection and do not forward browser credentials',async t=>{
+  const e=env(),path='/api/review/monitor';
+  await call(e,'/verify');
+  const owner=accountFixture(e,'active',true);
+  const at=Math.floor(Date.now()/1000)-300;
+  const run={id:1001,workflow_id:466196683,path:'.github/workflows/observability.yml',
+    head_branch:'main',head_repository:{id:1285636508},repository:{id:1285636508,private:false},
+    status:'completed',event:'schedule',run_attempt:1,created_at:new Date(at*1000).toISOString()};
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    calls.push({url,keys:[...new Headers(init.headers).keys()]});
+    if (url.includes('/workflows/')) return Response.json({workflow_runs:[run]});
+    return Response.json({total_count:1,jobs:[{name:'public',run_id:run.id,run_attempt:1,
+      status:'completed',conclusion:'success',steps:[{name:'SOC v1 public 81 0 0',status:'completed',conclusion:'success'}]}]});
+  });
+  for (let i=0;i<2;i++) {
+    const response=await browserCall(e,owner,path);
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('Cache-Control'),/no-store/);
+    const {portfolio}=await response.json();
+    assert.deepEqual(portfolio,{public:{runId:1001,at,status:'pass',passed:81,failed:0,unavailable:0},
+      postmark:null,coverage:null});
+  }
+  assert.equal(calls.length,2);
+  for (const {url,keys} of calls) {
+    assert.equal(new URL(url).origin,'https://api.github.com');
+    assert.deepEqual(keys,['accept','user-agent','x-github-api-version']);
+  }
 });

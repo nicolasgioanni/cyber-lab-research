@@ -55,6 +55,48 @@ test('untrusted fields cannot produce markup, links or trusted labels',()=>{
   assert.equal(links(card).length,0);
 });
 
+const previousSite={runId:123,at:now-60,status:'pass',passed:81,failed:0,unavailable:0};
+const delayedSite={public:null,siteIssue:'limit',siteRetryAt:now+120,lastSite:previousSite};
+
+test('site delays explicitly separate the retry time from the previous run',()=>{
+  const ui=dashboard();
+  const card=ui.render(delayedSite);
+  assert.match(card.textContent,/Result Hold · GitHub rate limit.*Retry after 2027-01-15 08:02:00 UTC/s);
+  assert.match(card.textContent,/Last verified checks 81 succeeded · 0 failed · 0 unavailable.*Previous run 2027-01-15 07:59:00 UTC.*View previous site check run/s);
+  assert.doesNotMatch(card.textContent,/Current|Passed|View site check run/);
+  assert.deepEqual(links(card).map(a=>a.href),['https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/123']);
+  assert.match(ui.render({public:null,siteIssue:'denied'}).textContent,/Hold · GitHub denied access/);
+  assert.match(ui.render({public:null,siteIssue:'busy'},true).textContent,/Retrying… Refresh delayed/);
+  assert.equal(ui.requests,0);
+});
+
+test('invalid or missing workflow evidence never shows prior checks',()=>{
+  const render=dashboard().render;
+  for (const [siteIssue,expected] of [['invalid','Report failed validation'],['empty','No eligible workflow run'],
+    ['__proto__','no current report'],['<img>','no current report'],[['busy'],'no current report']]) {
+    const card=render({...delayedSite,siteIssue});
+    assert.ok(card.textContent.includes('Result Hold · '+expected));
+    assert.doesNotMatch(card.textContent,/Last verified|Previous run|81 succeeded|__proto__|<img>/);
+    assert.equal(links(card).length,0);
+  }
+  for (const patch of [{at:now+1},{at:now-36*3600-1},{runId:'123/other'},{status:'pending'},{failed:-1}]) {
+    const card=render({...delayedSite,lastSite:{...previousSite,...patch}});
+    assert.doesNotMatch(card.textContent,/Last verified|Previous run/);
+    assert.equal(links(card).length,0);
+  }
+  for (const siteRetryAt of [now,now-1,'1800000120',now+86401,Number.MAX_SAFE_INTEGER])
+    assert.doesNotMatch(render({...delayedSite,siteRetryAt}).textContent,/Retry after/);
+});
+
+test('an actual workflow run always takes precedence over delay metadata',()=>{
+  for (const status of ['pending','fail','pass','unavailable']) {
+    const card=dashboard().render({...delayedSite,public:{runId:456,at:now,status}});
+    assert.match(card.textContent,/Freshness Current/);
+    assert.doesNotMatch(card.textContent,/GitHub rate limit|Retry after|Last verified|Previous run|81 succeeded/);
+    assert.deepEqual(links(card).map(a=>a.href),['https://github.com/nicolasgioanni/Smart-Porfolio/actions/runs/456']);
+  }
+});
+
 const live={version:1,asOf:now,since:now-86401,collected:now-20,reports:0,issues:0,unknown:0,eligibleWeeks:0,
   external:'delivered',externalAt:now-40,gap:'waiting',alertAt:null,
   inbox:{root:{reports:7,messages:8,failures:3},lab:{reports:0,messages:0,failures:0},
