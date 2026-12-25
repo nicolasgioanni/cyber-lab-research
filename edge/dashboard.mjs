@@ -106,11 +106,44 @@ function cleanWeekly(data,now) {
         status==='insufficient' && [0,1].includes(cleanWeeks))) throw Error('Invalid weekly summary');
   return {version,at,periodEnd,sourceAt,policy,status,cleanWeeks};
 }
+// A separate live view keeps incoming reports out of the frozen weekly decision.
+function cleanCoverage(data,now) {
+  const fields=['version','asOf','since','collected','reports','issues','unknown','eligibleWeeks',
+    'external','externalAt','gap','alertAt','inbox'];
+  if (!guardKeys(data,fields)) throw Error('Invalid mail coverage');
+  const {version,asOf,since,collected,reports,issues,unknown,eligibleWeeks,external,externalAt,gap,alertAt,inbox}=data;
+  const count=(value,max)=>Number.isSafeInteger(value) && value>=0 && value<=max;
+  if (version!==1 || !count(asOf,now) || !asOf || now-asOf>2700 ||
+      ![since,collected,externalAt,alertAt].every(t=>t===null || (count(t,asOf) && t>0)) ||
+      (since!==null && collected!==null && since>collected) ||
+      ![reports,issues,unknown].every(n=>n===null || count(n,400)) ||
+      (reports!==null && (issues ?? 0)+(unknown ?? 0)>reports) ||
+      !(eligibleWeeks===null || count(eligibleWeeks,2)) ||
+      !['none','pending','sent','delivered','failed','unavailable'].includes(external) ||
+      !['no_traffic','waiting','overdue','covered','unavailable'].includes(gap)) throw Error('Invalid mail coverage');
+  const domains=['root','lab','notify'];
+  let totals=null;
+  if (inbox!==null) {
+    if (!guardKeys(inbox,domains)) throw Error('Invalid reporting domains');
+    totals={};
+    for (const domain of domains) {
+      const item=inbox[domain];
+      if (!guardKeys(item,['reports','messages','failures']) ||
+          ![item.reports,item.messages,item.failures].every(n=>count(n,1e12)) ||
+          item.failures>item.messages || item.reports>item.messages) throw Error('Invalid domain counts');
+      totals[domain]={reports:item.reports,messages:item.messages,failures:item.failures};
+    }
+  }
+  return {version,asOf,since,collected,reports,issues,unknown,eligibleWeeks,external,externalAt,gap,alertAt,inbox:totals};
+}
 function emailSecuritySnapshot(env,mode,now,origin) {
   return guardSnapshot(env,mode,origin,'https://guard.internal/v1/status',cleanEmailSecurity);
 }
 function weeklySnapshot(env,mode,origin) {
   return guardSnapshot(env,mode,origin,'https://guard.internal/v1/weekly',cleanWeekly);
+}
+function coverageSnapshot(env,mode,origin) {
+  return guardSnapshot(env,mode,origin,'https://guard.internal/v1/coverage',cleanCoverage);
 }
 async function guardSnapshot(env,mode,origin,url,validate) {
   const eligible=OWNER_PORTAL ? origin==='https://owner.lab.nicolasmgioanni.dev' && mode==='enforced' :
@@ -144,11 +177,12 @@ async function ownerMonitor(request,env,ownerArgs) {
   const db=env.LAB_EVENTS;
   const state = await db.prepare('SELECT mode,unixepoch() AS now FROM owner_device_policy WHERE singleton=1').first();
   const origin=new URL(request.url).origin;
-  const [lab,home,site,emailSecurity,postmark]=await Promise.all([
+  const [lab,home,site,emailSecurity,postmark,coverage]=await Promise.all([
     labAlerts(env),homeSnapshot(env,state.mode,state.now),portfolioSnapshot(),
-    emailSecuritySnapshot(env,state.mode,state.now,origin),weeklySnapshot(env,state.mode,origin)]);
-  // Join only inside this owner request. No weekly data enters the public site cache.
-  const portfolio={public:site?.public ?? null,postmark};
+    emailSecuritySnapshot(env,state.mode,state.now,origin),weeklySnapshot(env,state.mode,origin),
+    coverageSnapshot(env,state.mode,origin)]);
+  // Join only inside this owner request. No mail data enters the public site cache.
+  const portfolio={public:site?.public ?? null,postmark,coverage};
   if (site?.retryable) portfolio.retryable=true;
   if (!await db.prepare(OWNER_SESSION).bind(...ownerArgs).first()) return sessionEnded();
   return reviewJson({asOf:state.now,lab,home,portfolio,emailSecurity});

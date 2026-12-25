@@ -20,9 +20,9 @@ function dashboard() {
   const document={hidden:false,createElement:tag=>new Node(tag),querySelector:()=>null,addEventListener(){}};
   const FixedDate=class extends Date { static now() { return now*1000; } };
   const script=source.replace("  window.addEventListener('lab-private-ready', start);",
-    "  window.testPortfolio=portfolioStatus; window.testEmail=emailSecurityStatus;\n  window.addEventListener('lab-private-ready', start);");
+    "  window.testPortfolio=portfolioStatus; window.testEmail=emailSecurityStatus; window.testAlerts=alerts;\n  window.addEventListener('lab-private-ready', start);");
   runInNewContext(script,{window,document,location:{pathname:'/dashboard'},Date:FixedDate,clearTimeout,AbortController});
-  return {render:window.testPortfolio,email:window.testEmail,events,get requests(){ return requests; }};
+  return {render:window.testPortfolio,email:window.testEmail,alerts:window.testAlerts,events,get requests(){ return requests; }};
 }
 const links=node=>[...(node.tag==='a' ? [node] : []),...node.children.flatMap(links)];
 
@@ -53,6 +53,52 @@ test('untrusted fields cannot produce markup, links or trusted labels',()=>{
   assert.doesNotMatch(card.textContent,/<img>|__proto__/);
   assert.match(card.textContent,/Hold · no current report.*Unavailable.*DMARC reporting.*Hold · no current report/s);
   assert.equal(links(card).length,0);
+});
+
+const live={version:1,asOf:now,since:now-86401,collected:now-20,reports:0,issues:0,unknown:0,eligibleWeeks:0,
+  external:'delivered',externalAt:now-40,gap:'waiting',alertAt:null,
+  inbox:{root:{reports:7,messages:8,failures:3},lab:{reports:0,messages:0,failures:0},
+    notify:{reports:5,messages:12,failures:0}}};
+const report={at:now-60,status:'insufficient',cleanWeeks:0};
+
+test('live status separates test delivery, history and other domains from the weekly score',()=>{
+  const ui=dashboard();
+  const card=ui.render({postmark:report,coverage:live});
+  assert.match(card.textContent,/0 \/ 2.*Postmark coverage.*No reports yet.*Building · 0 \/ 2 full weeks.*Retained reports 0/s);
+  assert.match(card.textContent,/Gmail test Delivered.*Awaiting reports.*Last gap alert None recorded/s);
+  assert.match(card.textContent,/Last 14 days.*Root 7 8 3.*lab 0 0 0.*notify.lab 5 12 0/s);
+  assert.equal(ui.requests,0);
+  assert.equal(links(card).length,0);
+  const show=patch=>ui.render({postmark:report,coverage:{...live,reports:2,eligibleWeeks:2,...patch}}).textContent;
+  assert.match(show({gap:'overdue',alertAt:now-60}),/Weekly coverage incomplete.*Overdue · 48h or more.*Last gap alert .* UTC/s);
+  assert.match(show({issues:1}),/Check authentication.*1 flagged/s);
+  assert.match(show({unknown:1}),/Unclassified reports.*1 unclassified/s);
+  assert.match(show({external:'failed'}),/Gmail test Failed/);
+});
+
+test('unavailable or stale mail evidence cannot look like a clean or zero report count',()=>{
+  const show=patch=>dashboard().render({postmark:report,coverage:{...live,...patch}}).textContent;
+  const expired=show({asOf:now-2701});
+  assert.match(expired,/Hold · insufficient data.*Live mail coverage unavailable/s);
+  assert.doesNotMatch(expired,/No reports yet|Root 7|Delivered/);
+  const stale=show({collected:now-86401,gap:'covered'});
+  assert.match(stale,/Collection stale.*History Unavailable.*Retained reports Unavailable.*Delivered.*Report window Unavailable.*Root 7/s);
+  assert.doesNotMatch(stale,/No reports yet|Covered/);
+  const partial=show({collected:null,since:null,reports:null,external:'<img>',inbox:null});
+  assert.match(partial,/Collection Unavailable.*Retained reports Unavailable.*Gmail test Unavailable.*Domain counts unavailable/s);
+  assert.doesNotMatch(partial,/No reports yet|<img>|Root 0/);
+  assert.match(show({collected:now-86400}),/No reports yet/);
+});
+
+test('only a current confirmed gap appears in Overview and Alerts',()=>{
+  const {alerts}=dashboard();
+  const lab={alerts:[],recovered:[]},overdue={...live,gap:'overdue'};
+  assert.match(alerts(lab,true,overdue).textContent,/Warning DMARC coverage overdue 1 open/);
+  assert.match(alerts(lab,false,overdue).textContent,/DMARC coverage overdue.*after 48 hours/s);
+  for (const info of [live,{...overdue,collected:now-86401},{...overdue,asOf:now-2701},null])
+    assert.doesNotMatch(alerts(lab,true,info).textContent,/DMARC coverage overdue/);
+  lab.alerts.push({event:'device_revoked',severity:'critical'});
+  assert.match(alerts(lab,true,overdue).textContent,/Critical Device revoked 2 open/);
 });
 
 test('private events do not start monitoring without the owner review link',()=>{

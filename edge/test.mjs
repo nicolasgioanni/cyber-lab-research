@@ -15,15 +15,15 @@ const host = 'https://lab.nicolasmgioanni.dev';
 const runtime = mkdtempSync(join(tmpdir(),'lab-edge-'));
 const encoder = new TextEncoder();
 const algorithm = {name:'ECDSA',namedCurve:'P-256'};
-let handle,ownerHandle,revision,snapshot,emailSnapshot,publicEmailSnapshot,weeklyOwner,weeklyPages;
+let handle,ownerHandle,revision,snapshot,emailSnapshot,publicEmailSnapshot,weeklyOwner,weeklyPages,coverageOwner,coveragePages;
 before(async () => {
   execFileSync('python3',['edge/package.py',runtime],{cwd:root});
-  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,homeSnapshot,emailSecuritySnapshot,weeklySnapshot};');
-  ({handle,POLICY_REVISION:revision,homeSnapshot:snapshot,emailSecuritySnapshot:publicEmailSnapshot,weeklySnapshot:weeklyPages} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
+  writeFileSync(join(runtime,'worker.mjs'),readFileSync(join(runtime,'_worker.js'),'utf8')+'\nexport {handle,POLICY_REVISION,homeSnapshot,emailSecuritySnapshot,weeklySnapshot,coverageSnapshot};');
+  ({handle,POLICY_REVISION:revision,homeSnapshot:snapshot,emailSecuritySnapshot:publicEmailSnapshot,weeklySnapshot:weeklyPages,coverageSnapshot:coveragePages} = await import(pathToFileURL(join(runtime,'worker.mjs'))));
   const ownerDir=join(runtime,'owner');
   execFileSync('python3',['edge/package.py','--owner',ownerDir],{cwd:root});
-  writeFileSync(join(ownerDir,'test-owner.mjs'),readFileSync(join(ownerDir,'owner.mjs'),'utf8')+'\nexport {handle,emailSecuritySnapshot,weeklySnapshot};');
-  ({handle:ownerHandle,emailSecuritySnapshot:emailSnapshot,weeklySnapshot:weeklyOwner}=await import(pathToFileURL(join(ownerDir,'test-owner.mjs'))));
+  writeFileSync(join(ownerDir,'test-owner.mjs'),readFileSync(join(ownerDir,'owner.mjs'),'utf8')+'\nexport {handle,emailSecuritySnapshot,weeklySnapshot,coverageSnapshot};');
+  ({handle:ownerHandle,emailSecuritySnapshot:emailSnapshot,weeklySnapshot:weeklyOwner,coverageSnapshot:coverageOwner}=await import(pathToFileURL(join(ownerDir,'test-owner.mjs'))));
 });
 after(() => rmSync(runtime,{force:true,recursive:true}));
 
@@ -1109,7 +1109,7 @@ test('owner monitoring separates lab alerts from examples, grants no guest acces
   assert.equal(result.status,200);
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
-  assert.deepEqual(data.portfolio,{public:null,postmark:null,retryable:true});
+  assert.deepEqual(data.portfolio,{public:null,postmark:null,coverage:null,retryable:true});
   assert.equal(portfolioCalls,2);
   assert.equal(data.emailSecurity,null);
   assert.equal(guardCalls,0);
@@ -1299,6 +1299,43 @@ test('weekly binding rejects previews, wrong hosts, staged owner devices, missin
   }
 });
 
+function coverageFixture(now) {
+  const domain={reports:3,messages:18,failures:1};
+  return {version:1,asOf:now,since:now-900000,collected:now-50,reports:5,issues:1,unknown:0,eligibleWeeks:1,
+    external:'delivered',externalAt:now-400,gap:'waiting',alertAt:null,inbox:{root:domain,lab:domain,notify:domain}};
+}
+
+test('live reporting stays on the production binding and accepts only bounded mail summaries',async()=>{
+  const now=Math.floor(Date.now()/1000), valid=coverageFixture(now), owner='https://owner.lab.nicolasmgioanni.dev';
+  let payload=valid,calls=0;
+  const e={LAB_DMARC_GUARD_ENV:'production',LAB_DMARC_GUARD:{fetch:async(url,options)=>{
+    calls++;
+    assert.equal(url,'https://guard.internal/v1/coverage');
+    assert.equal(options.method,'GET'); assert.equal(options.redirect,'manual');
+    assert.equal(options.headers,undefined); assert.ok(options.signal);
+    return Response.json(payload);
+  }}};
+  assert.equal(await coveragePages({...e,LAB_DMARC_GUARD_ENV:'preview'},'staged',host),null);
+  assert.equal(await coveragePages(e,'staged','https://preview.pages.dev'),null);
+  assert.equal(await coveragePages(e,'enforced',owner),null);
+  assert.equal(await coverageOwner(e,'staged',owner),null);
+  assert.equal(calls,0);
+  assert.deepEqual(await coveragePages(e,'staged',host),valid);
+  assert.deepEqual(await coverageOwner(e,'enforced',owner),valid);
+  const {inbox}=valid;
+  for (const change of [{version:2},{email:'discard'},{asOf:null},{asOf:now-2701},{asOf:now+100},
+    {since:now},{collected:now+1},{reports:'5'},{reports:401},{issues:-1},{unknown:5},{eligibleWeeks:3},
+    {external:'discard'},{externalAt:0},{gap:'discard'},{alertAt:now+1},{inbox:[]},
+    {inbox:{...inbox,other:inbox.root}},{inbox:{...inbox,lab:{...inbox.lab,raw:'discard'}}},
+    {inbox:{...inbox,root:{...inbox.root,messages:1e12+1}}},{inbox:{...inbox,notify:{...inbox.notify,failures:19}}}]) {
+    payload={...valid,...change};
+    assert.equal(await coveragePages(e,'staged',host),null,JSON.stringify(change));
+  }
+  payload={...valid,collected:null,since:null,reports:null,unknown:null,issues:null,eligibleWeeks:null,
+    external:'unavailable',externalAt:null,gap:'unavailable',inbox:null};
+  assert.deepEqual(await coveragePages(e,'staged',host),payload);
+});
+
 test('owner guard fetch follows signed session, owner role and enforced device verification',async(t)=>{
   t.mock.method(globalThis,'fetch',async()=>{throw Error('offline fixture');});
   const e=env(); await call(e,'/verify');
@@ -1329,10 +1366,10 @@ test('owner guard fetch follows signed session, owner role and enforced device v
   const status={version:1,asOf:now,armed:false,policy:'none',spf:'unknown',dkim:'unknown',cleanWeeks:null,
     verifiedPaths:null,failures:null,rollbackReady:false,nextReview:null,state:'observing',incidents:[]};
   e.LAB_DMARC_GUARD_ENV='production';
-  const weekly=weeklyReportFixture(now);
+  const weekly=weeklyReportFixture(now),coverage=coverageFixture(now);
   e.LAB_DMARC_GUARD={fetch:async(url,options)=>{
     calls++; assert.equal(options.headers,undefined);
-    return Response.json(url==='https://guard.internal/v1/weekly' ? weekly : status);
+    return Response.json(url==='https://guard.internal/v1/weekly' ? weekly : url==='https://guard.internal/v1/coverage' ? coverage : status);
   }};
   assert.equal((await request(path,'GET',owner.cookie)).status,401);
   assert.equal((await request(path,'GET',guest.cookie)).status,401);
@@ -1342,7 +1379,8 @@ test('owner guard fetch follows signed session, owner role and enforced device v
   const data=await response.json();
   assert.deepEqual(data.emailSecurity,status);
   assert.deepEqual(data.portfolio.postmark,weekly);
-  assert.equal(calls,2);
+  assert.deepEqual(data.portfolio.coverage,coverage);
+  assert.equal(calls,3);
 });
 
 
@@ -1355,11 +1393,11 @@ test('production Pages signed owner alone can read guard status through normal s
     verifiedPaths:null,failures:null,rollbackReady:false,nextReview:null,state:'observing',incidents:[]};
   let calls=0;
   e.LAB_DMARC_GUARD_ENV='production';
-  const weekly=weeklyReportFixture(now);
+  const weekly=weeklyReportFixture(now),coverage=coverageFixture(now);
   e.LAB_DMARC_GUARD={fetch:async(url,options)=>{
     calls++; assert.equal(options.method,'GET'); assert.equal(options.redirect,'manual');
     assert.equal(options.headers,undefined); assert.ok(options.signal);
-    return Response.json(url==='https://guard.internal/v1/weekly' ? weekly : status);
+    return Response.json(url==='https://guard.internal/v1/weekly' ? weekly : url==='https://guard.internal/v1/coverage' ? coverage : status);
   }};
   const path='/api/review/monitor';
   assert.equal((await call(e,path,{cookie:owner.cookie})).status,401);
@@ -1370,19 +1408,26 @@ test('production Pages signed owner alone can read guard status through normal s
   assert.match(result.headers.get('Cache-Control'),/no-store/);
   const data=await result.json();
   assert.deepEqual(data.emailSecurity,status);
-  assert.deepEqual(data.portfolio,{public:null,retryable:true,postmark:weekly});
-  assert.equal(calls,2);
+  assert.deepEqual(data.portfolio,{public:null,retryable:true,postmark:weekly,coverage});
+  assert.equal(calls,3);
   const preview=await call(e,path,{cookie:owner.cookie,otherHost:'https://preview.pages.dev'});
   assert.notEqual(preview.status,200);
-  assert.equal(calls,2);
+  assert.equal(calls,3);
   for (const bad of [()=>Response.json({...weekly,unexpected:'private'}),()=>new Response(null,{status:503}),
     ()=>new Response('x'.repeat(8193),{headers:{'content-type':'application/json'}}),
     ()=>Response.json(weekly,{status:302,headers:{Location:'https://example.invalid/'}})]) {
-    e.LAB_DMARC_GUARD.fetch=async url=>url.endsWith('/weekly') ? bad() : Response.json(status);
+    e.LAB_DMARC_GUARD.fetch=async url=>url.endsWith('/weekly') ? bad() : Response.json(url.endsWith('/coverage') ? coverage : status);
     const partial=await (await browserCall(e,owner,path)).json();
     assert.equal(partial.portfolio.postmark,null);
+    assert.deepEqual(partial.portfolio.coverage,coverage);
     assert.deepEqual(partial.emailSecurity,status);
   }
+  e.LAB_DMARC_GUARD.fetch=async url=>url.endsWith('/coverage') ? Response.json({...coverage,raw:'discard'}) :
+    Response.json(url.endsWith('/weekly') ? weekly : status);
+  const independent=await (await browserCall(e,owner,path)).json();
+  assert.equal(independent.portfolio.coverage,null);
+  assert.deepEqual(independent.portfolio.postmark,weekly);
+  assert.deepEqual(independent.emailSecurity,status);
   delete e.LAB_DMARC_GUARD;
   assert.equal((await (await browserCall(e,owner,path)).json()).emailSecurity,null);
   e.LAB_DMARC_GUARD={fetch:async()=>{calls++; return Response.json(status);}};
@@ -1393,5 +1438,5 @@ test('production Pages signed owner alone can read guard status through normal s
   seedSession(e,owner); // No approved device context: the existing check must deny it.
   assert.equal((await call(e,'/api/session/challenge',{cookie:owner.cookie,method:'POST',
     headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
-  assert.equal(calls,2);
+  assert.equal(calls,3);
 });
