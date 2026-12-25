@@ -463,6 +463,9 @@ html:has(#visitor-dialog[open]) { overflow: hidden; }
 .monitor-dmarc-counts .monitor-policy { display: block; font-size: .78rem; line-height: 1.45; margin-top: .2rem; }
 .monitor-dmarc-counts .monitor-policy:not(.monitor-warning) { color: var(--color-muted); }
 .monitor-dmarc-counts th[scope="row"] { font-weight: normal; color: var(--color-ink-strong); }
+.monitor-daily .monitor-row { padding-block: .45rem; column-gap: .55rem; font-size: var(--font-size-small); }
+.monitor-daily .monitor-value { overflow-wrap: anywhere; }
+.monitor-daily section { min-width: 0; }
 
 @media (max-width: 860px) {
   .monitor-portfolio-columns, .monitor-email-columns { grid-template-columns: minmax(0,1fr); gap: var(--space-5); }

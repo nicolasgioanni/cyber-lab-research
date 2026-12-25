@@ -19,3 +19,7 @@ service = "nmg-lab-admission-limiter"
 [[env.production.services]]
 binding = "LAB_DMARC_GUARD"
 service = "portfolio-dmarc-status"
+
+[[env.production.services]]
+binding = "LAB_DAILY_MAIL"
+service = "ng-dmarc-daily"
